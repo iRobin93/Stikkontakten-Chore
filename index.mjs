@@ -49,6 +49,8 @@ const DEFAULT_SETTINGS = {
   meetingPoints: 10, // poeng for oppmøte (plassholder)
   meetingCheckinBeforeMin: 15, // innsjekk åpner så mange minutter før start
   meetingCheckinAfterMin: 180, // og stenger så mange minutter etter start
+  meetingReminderMin: 120, // påminnelse sendes inntil så mange minutter før start (0 = av)
+  meetingReminderPing: 1, // obligatoriske møter: nevn Frivillig-rollen i påminnelsen (1 = på)
   untakenAlertDays: 3, // admin-varsel hvis ingen har tatt en oppgave (0 = av)
   // Nivåer (nivå beregnes av totalEarned). Plassholdere – sett dine egne.
   levelVeteranPoints: 100,
@@ -106,6 +108,20 @@ const SETTING_DEFS = {
     label: "Reservekanal hvis DM er stengt (innsjekk)",
   },
   summaryChannelId: { type: "id", label: "Kanal for ukesoppsummering" },
+  meetingReminderMin: {
+    type: "int",
+    min: 0,
+    max: 1440,
+    label:
+      "Møtepåminnelse: send inntil så mange minutter før start (0 = av)",
+  },
+  meetingReminderPing: {
+    type: "int",
+    min: 0,
+    max: 1,
+    label:
+      "Påminnelse for obligatoriske møter: nevn Frivillig-rollen (1 = på)",
+  },
   meetingPoints: {
     type: "int",
     min: 0,
@@ -1293,10 +1309,109 @@ async function runCheckins() {
   return { due: due.length, sent };
 }
 
+/* ---------- Møtepåminnelser (kjøres av timesjobben) ---------- */
+
+// Sendes første gang timesjobben kjører innenfor vinduet, altså mellom
+// meetingReminderMin og (meetingReminderMin − 60) minutter før start.
+async function runMeetingReminders() {
+  const settings = await loadSettings();
+  const windowMin = settings.meetingReminderMin;
+  if (!windowMin) return { off: true };
+
+  const nowIso = new Date().toISOString();
+  const until = new Date(Date.now() + windowMin * 60000).toISOString();
+  const upcoming = await queryAll({
+    IndexName: "GSI1",
+    KeyConditionExpression: "GSI1PK = :p AND GSI1SK BETWEEN :a AND :b",
+    FilterExpression: "attribute_not_exists(reminderSentAt)",
+    ExpressionAttributeValues: { ":p": "MEETINGS", ":a": nowIso, ":b": until },
+  });
+
+  const guild = guildIdOf(settings);
+  let dms = 0;
+  let pings = 0;
+  for (const m of upcoming) {
+    // «Claim» først, så påminnelsen bare sendes én gang selv om jobben kjører parallelt
+    try {
+      await db.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: meetingKey(m.id),
+          UpdateExpression: "SET reminderSentAt = :ts",
+          ConditionExpression: "attribute_not_exists(reminderSentAt)",
+          ExpressionAttributeValues: { ":ts": now() },
+        }),
+      );
+    } catch (err) {
+      if (err.name === "ConditionalCheckFailedException") continue;
+      throw err;
+    }
+
+    const ts = Math.floor(Date.parse(m.startsAt) / 1000);
+    const link =
+      guild && m.channelId && m.messageId
+        ? `https://discord.com/channels/${guild}/${m.channelId}/${m.messageId}`
+        : null;
+    const where = link
+      ? ` i [møtemeldingen](${link})`
+      : m.channelId
+        ? ` i møtemeldingen i <#${m.channelId}>`
+        : " i møtemeldingen";
+
+    // DM til alle påmeldte som ikke har sjekket inn
+    const { attendees } = await meetingPeople(m.id);
+    const content =
+      `⏰ **Påminnelse:** ${m.required ? "det obligatoriske møtet " : ""}**${m.title}** starter <t:${ts}:R> (kl. <t:${ts}:t>).\n` +
+      `Husk å trykke «Jeg er her» når du kommer.\n` +
+      (m.required
+        ? `Kan du ikke likevel? Trykk «Kan ikke komme»${where} og skriv en kort grunn.`
+        : `Kan du ikke likevel? Trykk «Meld meg av»${where}.`);
+    for (const a of attendees) {
+      if (a.attended) continue;
+      if (await tryDM(a.userId, { content })) dms++;
+    }
+
+    // Obligatorisk: svar på møtemeldingen og nevn Frivillig-rollen, så de som ikke har svart, får beskjed
+    if (
+      m.required &&
+      settings.meetingReminderPing === 1 &&
+      settings.volunteerRoleId &&
+      m.channelId
+    ) {
+      try {
+        await postToChannel(m.channelId, {
+          content:
+            `⏰ <@&${settings.volunteerRoleId}> Obligatorisk møte: **${m.title}** starter <t:${ts}:R> (kl. <t:${ts}:t>).\n` +
+            `Har du ikke svart ennå? Trykk «Jeg kommer» eller «Kan ikke komme» i meldingen over.`,
+          allowed_mentions: { roles: [settings.volunteerRoleId] },
+          ...(m.messageId
+            ? { message_reference: { message_id: m.messageId, fail_if_not_exists: false } }
+            : {}),
+        });
+        pings++;
+      } catch (err) {
+        console.warn("Kunne ikke poste påminnelse i kanalen", m.channelId, err.message);
+      }
+    }
+  }
+  return { meetings: upcoming.length, dms, pings };
+}
+
 async function runJob(job, event = {}) {
   switch (job) {
-    case "checkin":
-      return runCheckins();
+    case "checkin": {
+      // Timesjobben: innsjekk på oppgaver og møtepåminnelser. Den ene stopper ikke den andre.
+      const [checkins, reminders] = await Promise.allSettled([
+        runCheckins(),
+        runMeetingReminders(),
+      ]);
+      for (const r of [checkins, reminders])
+        if (r.status === "rejected") console.error("Timesjobb feilet:", r.reason);
+      return {
+        checkins: checkins.value ?? String(checkins.reason),
+        reminders: reminders.value ?? String(reminders.reason),
+      };
+    }
     case "nightly":
       return runNightly();
     case "weekly":
@@ -2391,6 +2506,26 @@ async function cmdMalSlett(i, opts) {
 /* ---------- Møter og oppmøte ---------- */
 
 const meetingKey = (id) => ({ PK: `MEETING#${id}`, SK: "META" });
+// Kommende møter slås opp på starttid (brukes av påminnelsene)
+const meetingIndex = (startsAt) => ({
+  GSI1PK: "MEETINGS",
+  GSI1SK: startsAt,
+});
+
+// Husker hvor møtemeldingen ligger, så påminnelsen kan lenke og svare på den
+async function saveMeetingMessage(meetingId, msg) {
+  if (!msg?.id) return;
+  await db
+    .send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: meetingKey(meetingId),
+        UpdateExpression: "SET channelId = :c, messageId = :m",
+        ExpressionAttributeValues: { ":c": msg.channel_id, ":m": msg.id },
+      }),
+    )
+    .catch((e) => console.warn("Kunne ikke lagre møtemelding-ID", e.message));
+}
 const attendeeKey = (id, uid) => ({
   PK: `MEETING#${id}`,
   SK: `ATTENDEE#${uid}`,
@@ -2516,6 +2651,7 @@ async function cmdMote(i, opts, userId) {
     startsAt,
     createdBy: userId,
     createdAt: now(),
+    ...meetingIndex(startsAt),
   };
   await db.send(
     new PutCommand({
@@ -2526,7 +2662,8 @@ async function cmdMote(i, opts, userId) {
   );
   // Postes som vanlig bot-melding (ikke interaksjonssvar), så den kan redigeres senere
   try {
-    await postToChannel(i.channel_id, await renderMeetingFull(meeting));
+    const msg = await postToChannel(i.channel_id, await renderMeetingFull(meeting));
+    await saveMeetingMessage(id, msg);
   } catch (err) {
     console.error("Kunne ikke poste møtemelding", err.message);
     return ephemeral(
@@ -5163,6 +5300,7 @@ async function spawnMeetingFromTemplate(tpl) {
     createdBy: "system",
     createdAt: now(),
     templateId: tpl.id,
+    ...meetingIndex(osloLocalToIso(occ, tpl.time)),
   };
   const r = await transact([
     {
@@ -5186,7 +5324,8 @@ async function spawnMeetingFromTemplate(tpl) {
   if (!r.ok) return null; // noen andre rakk det først
 
   try {
-    await postToChannel(tpl.channelId, await renderMeetingFull(meeting));
+    const msg = await postToChannel(tpl.channelId, await renderMeetingFull(meeting));
+    await saveMeetingMessage(id, msg);
     return { meeting, occ };
   } catch (err) {
     console.error("Kunne ikke poste møte fra mal", tpl.id, err.message);
@@ -5353,7 +5492,7 @@ const permBits = (...p) => p.reduce((a, b) => a | b, 0n).toString();
 const SETUP_ROLES = [
   { key: "adminRoleId", name: "Frivillig-admin", color: 0xe67e22 },
   { key: "leaderRoleId", name: "Voksen leder", color: 0x3498db },
-  { key: "volunteerRoleId", name: "Frivillig", color: 0x57f287, botAssigns: true },
+  { key: "volunteerRoleId", name: "Frivillig", color: 0x57f287, botAssigns: true, mentionable: true },
   { key: "roleRecruitId", name: "Rekrutt", color: 0x95a5a6, botAssigns: true },
   { key: "roleVeteranId", name: "Veteran", color: 0x5865f2, botAssigns: true },
   { key: "roleLegendId", name: "Legende", color: 0xf1c40f, botAssigns: true },
@@ -5501,7 +5640,7 @@ async function runSetup(p) {
                 color: spec.color,
                 permissions: "0",
                 hoist: false,
-                mentionable: false,
+                mentionable: spec.mentionable === true, // Frivillig: så møtepåminnelser kan nevne rollen
               },
             }),
           );

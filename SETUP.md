@@ -305,3 +305,22 @@ Kjør `/oppsett` (admin) én gang etter at boten er invitert. Den lager det som 
 - Ligger en eksisterende Frivillig- eller nivårolle over botens rolle, får du beskjed om å flytte botens rolle opp.
 - Admin- og lederrollen ligger nå i innstillingene. `ADMIN_ROLE_ID` og `LEADER_ROLE_ID` brukes bare hvis de ikke er satt der.
 - Etterpå: gi deg selv og de andre voksne rollene Frivillig-admin eller Voksen leder, og fest knappmeldingen.
+
+## Fase 9: møtepåminnelser
+
+Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ingen ny schedule trengs.
+
+- **Alle påmeldte** som ikke har sjekket inn, får en DM: når møtet starter, at de må trykke «Jeg er her», og en lenke til møtemeldingen hvis de ikke kan likevel («Kan ikke komme» på obligatoriske møter, «Meld meg av» ellers).
+- **Obligatoriske møter:** boten svarer også på møtemeldingen og nevner Frivillig-rollen, så de som ikke har svart, får beskjed. (Boten kan ikke vite hvem som ikke har svart uten tillatelsen *Server Members*, så rollen nevnes for alle.)
+- **Når:** første gang timesjobben kjører innenfor vinduet. Med standard 120 minutter kommer påminnelsen mellom 2 og 1 time før start. Hver påminnelse sendes bare én gang.
+
+| Innstilling | Standard | Betydning |
+| --- | --- | --- |
+| `meetingReminderMin` | 120 | Påminnelse sendes inntil så mange minutter før start. 0 = av |
+| `meetingReminderPing` | 1 | 1 = nevn Frivillig-rollen ved obligatoriske møter, 0 = bare DM |
+
+**Merk**
+
+- Gjelder møter som opprettes etter denne oppdateringen. Møter som allerede er lagt ut, får ingen påminnelse.
+- For at rollen faktisk skal varsle folk, må den kunne nevnes. `/oppsett` lager Frivillig-rollen slik nå. Har du rollen fra før: Serverinnstillinger → Roller → Frivillig → slå på «Tillat at alle kan @nevne denne rollen», eller gi botens rolle tillatelsen «Nevn @everyone, @here og alle roller».
+- DM sendes ikke på nytt i reservekanalen hvis DM er stengt (for å unngå støy). Rollen nevnes uansett ved obligatoriske møter.
