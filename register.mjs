@@ -472,7 +472,7 @@ const commands = [
       {
         type: CHANNEL,
         name: "kanal",
-        description: "Kanal møtet legges ut i (standard: denne)",
+        description: "Kanal (brukes bare hvis møtekanalen ikke er satt)",
         channel_types: [0, 5],
       },
       {

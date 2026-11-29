@@ -80,6 +80,7 @@ const DEFAULT_SETTINGS = {
   adminRoleId: process.env.ADMIN_ROLE_ID ?? null,
   leaderRoleId: process.env.LEADER_ROLE_ID ?? null,
   hubChannelId: null,
+  meetingChannelId: null, // satt = alle møter legges ut her (også fra møtemaler)
   categoryId: null,
   guildId: null,
 };
@@ -241,6 +242,10 @@ const SETTING_DEFS = {
   hubChannelId: {
     type: "id",
     label: "Kanal for frivillige (oppgaver og møter)",
+  },
+  meetingChannelId: {
+    type: "id",
+    label: "Møtekanal (alle møter legges ut her, også fra møtemaler)",
   },
   categoryId: { type: "id", label: "Kategori for frivillig-kanalene" },
   guildId: { type: "id", kind: "plain", label: "Server-ID (settes av /oppsett)" },
@@ -2332,7 +2337,7 @@ async function runNightly() {
     if (r?.meeting) meetings++;
     else if (r?.error)
       failed.push(
-        `• **${tpl.title}** i <#${tpl.channelId}>: ${channelErrorHint(r.error)}`,
+        `• **${tpl.title}** i <#${meetingChannelFor(settings, tpl.channelId)}>: ${channelErrorHint(r.error)}`,
       );
   }
   if (failed.length && settings.adminChannelId) {
@@ -2506,6 +2511,10 @@ async function cmdMalSlett(i, opts) {
 /* ---------- Møter og oppmøte ---------- */
 
 const meetingKey = (id) => ({ PK: `MEETING#${id}`, SK: "META" });
+// Hvor et møte legges ut: møtekanalen hvis den er satt, ellers malens egen kanal
+const meetingChannelFor = (settings, fallback) =>
+  settings?.meetingChannelId || fallback || null;
+
 // Kommende møter slås opp på starttid (brukes av påminnelsene)
 const meetingIndex = (startsAt) => ({
   GSI1PK: "MEETINGS",
@@ -2660,17 +2669,26 @@ async function cmdMote(i, opts, userId) {
       ConditionExpression: "attribute_not_exists(PK)",
     }),
   );
-  // Postes som vanlig bot-melding (ikke interaksjonssvar), så den kan redigeres senere
+  // Postes som vanlig bot-melding (ikke interaksjonssvar), så den kan redigeres senere.
+  // Møtekanalen brukes hvis den er satt, ellers kanalen kommandoen ble kjørt i.
+  const channelId = meetingChannelFor(await loadSettings(), i.channel_id);
   try {
-    const msg = await postToChannel(i.channel_id, await renderMeetingFull(meeting));
+    const msg = await postToChannel(channelId, await renderMeetingFull(meeting));
     await saveMeetingMessage(id, msg);
   } catch (err) {
     console.error("Kunne ikke poste møtemelding", err.message);
+    await db
+      .send(new DeleteCommand({ TableName: TABLE, Key: meetingKey(id) }))
+      .catch(() => {});
     return ephemeral(
-      "Møtet er lagret, men jeg fikk ikke postet i denne kanalen. Gi meg tillatelsen *Send Messages* her.",
+      `Jeg fikk ikke postet møtet i <#${channelId}>: ${channelErrorHint(err)}`,
     );
   }
-  return ephemeral("✅ Møtet er opprettet og lagt ut i kanalen.");
+  return ephemeral(
+    channelId === i.channel_id
+      ? "✅ Møtet er opprettet og lagt ut i kanalen."
+      : `✅ Møtet er opprettet og lagt ut i <#${channelId}>.`,
+  );
 }
 
 async function meetingJoin(meetingId, userId) {
@@ -5324,7 +5342,8 @@ async function spawnMeetingFromTemplate(tpl) {
   if (!r.ok) return null; // noen andre rakk det først
 
   try {
-    const msg = await postToChannel(tpl.channelId, await renderMeetingFull(meeting));
+    const channelId = meetingChannelFor(await loadSettings(), tpl.channelId);
+    const msg = await postToChannel(channelId, await renderMeetingFull(meeting));
     await saveMeetingMessage(id, msg);
     return { meeting, occ };
   } catch (err) {
@@ -5396,7 +5415,13 @@ async function cmdMoteMalNy(i, opts, userId) {
   );
 
   const spawned = await spawnMeetingFromTemplate(tpl);
-  const head = `✅ Møtemal **${tpl.title}** opprettet (${describeMeetingSchedule(tpl)}, i <#${tpl.channelId}>${tpl.required ? ", obligatorisk" : ""}).`;
+  const settings = await loadSettings();
+  const target = meetingChannelFor(settings, tpl.channelId);
+  const head =
+    `✅ Møtemal **${tpl.title}** opprettet (${describeMeetingSchedule(tpl)}, i <#${target}>${tpl.required ? ", obligatorisk" : ""}).` +
+    (opts.kanal && settings.meetingChannelId && opts.kanal !== settings.meetingChannelId
+      ? `\n_Merk: møtekanalen <#${settings.meetingChannelId}> er satt i /innstillinger, så møtene legges ut der og ikke i <#${opts.kanal}>._`
+      : "");
   if (spawned?.meeting)
     return ephemeral(`${head}\nNeste møte er allerede lagt ut i kanalen.`);
   if (spawned?.error)
@@ -5411,12 +5436,15 @@ async function cmdMoteMalNy(i, opts, userId) {
 
 async function cmdMoteMalListe(i) {
   if (!canManage(i)) return ephemeral(NO_ACCESS);
-  const templates = await listMeetingTemplates();
+  const [templates, settings] = await Promise.all([
+    listMeetingTemplates(),
+    loadSettings(),
+  ]);
   if (!templates.length)
     return ephemeral("Ingen møtemaler ennå. Lag en med `/møtemal-ny`.");
   const lines = templates.map(
     (t) =>
-      `• **${t.title}** · ${describeMeetingSchedule(t)} · <#${t.channelId}> · ${t.required ? "❗ obligatorisk · " : ""}${t.slots == null ? "ubegrenset" : `${t.slots} plasser`} · legges ut ${t.leadDays === 0 ? "samme dag" : `${t.leadDays} dager før`} · neste: ${fmtDate(upcomingOccurrence(t))}`,
+      `• **${t.title}** · ${describeMeetingSchedule(t)} · <#${meetingChannelFor(settings, t.channelId)}> · ${t.required ? "❗ obligatorisk · " : ""}${t.slots == null ? "ubegrenset" : `${t.slots} plasser`} · legges ut ${t.leadDays === 0 ? "samme dag" : `${t.leadDays} dager før`} · neste: ${fmtDate(upcomingOccurrence(t))}`,
   );
   return ephemeral(`**Møtemaler**\n${lines.join("\n")}`.slice(0, 1990));
 }
@@ -5513,7 +5541,14 @@ const SETUP_CHANNELS = [
     name: "frivillig",
     access: "volunteers",
     topic:
-      "For frivillige: /oppgaver, /mine-oppgaver, /poeng og møter. Ukesoppsummeringen kommer også her.",
+      "For frivillige: /oppgaver, /mine-oppgaver og /poeng. Ukesoppsummeringen kommer også her.",
+  },
+  {
+    keys: ["meetingChannelId"],
+    name: "møter",
+    access: "volunteers",
+    topic:
+      "Alle møter legges ut her. Meld deg på, meld forfall og sjekk inn med knappene.",
   },
   {
     keys: ["volunteerChannelId"],

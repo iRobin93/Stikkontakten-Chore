@@ -291,7 +291,8 @@ Kjør `/oppsett` (admin) én gang etter at boten er invitert. Den lager det som 
 | Kanal | Hvem ser den | Brukes til |
 | --- | --- | --- |
 | `#frivillig-admin` | Bare admin og ledere | Godkjenninger, forslag, ideer, gjester, forfall |
-| `#frivillig` | Frivillige og ledere | Oppgaver og møter, beskjeder til dem med stengt DM, ukesoppsummering |
+| `#frivillig` | Frivillige og ledere | Oppgaver, beskjeder til dem med stengt DM, ukesoppsummering |
+| `#møter` | Frivillige og ledere | Alle møter (innstillingen `meetingChannelId`) |
 | `#bli-frivillig` | Alle (bare lesing) | «Bli frivillig»-knappen (legges ut automatisk) |
 | `#før-og-etter` | Alle (bare lesing) | Bildekanal |
 | `#månedens-frivillige` | Alle (bare lesing) | Månedens frivillige |
@@ -324,3 +325,11 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 - Gjelder møter som opprettes etter denne oppdateringen. Møter som allerede er lagt ut, får ingen påminnelse.
 - For at rollen faktisk skal varsle folk, må den kunne nevnes. `/oppsett` lager Frivillig-rollen slik nå. Har du rollen fra før: Serverinnstillinger → Roller → Frivillig → slå på «Tillat at alle kan @nevne denne rollen», eller gi botens rolle tillatelsen «Nevn @everyone, @here og alle roller».
 - DM sendes ikke på nytt i reservekanalen hvis DM er stengt (for å unngå støy). Rollen nevnes uansett ved obligatoriske møter.
+
+## Fase 10: møtekanal
+
+- `/oppsett` lager `#møter` (synlig for frivillige og ledere) og lagrer den som `meetingChannelId`. Kjør `/oppsett` på nytt for å få kanalen hvis du har kjørt det før. Det som finnes fra før, røres ikke.
+- Når møtekanalen er satt, legges **alle** møter ut der: `/møte` uansett hvilken kanal kommandoen kjøres i, og møter fra møtemaler, også maler som ble laget før møtekanalen fantes.
+- `kanal`-valget på `/møtemal-ny` brukes bare hvis møtekanalen ikke er satt. Velger du en annen kanal mens møtekanalen er satt, sier boten fra.
+- Vil du tilbake til gammel oppførsel (møtet legges ut der kommandoen kjøres / i malens kanal): `/innstillinger innstilling:Møtekanal verdi:ingen`.
+- Møter som allerede er lagt ut, blir liggende der de er.
