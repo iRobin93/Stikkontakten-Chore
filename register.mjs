@@ -5,6 +5,7 @@ const STRING = 3;
 const INTEGER = 4;
 const BOOLEAN = 5;
 const CHANNEL = 7;
+const ROLE = 8;
 const USER = 6;
 const ATTACHMENT = 11;
 
@@ -531,6 +532,16 @@ const commands = [
         type: BOOLEAN,
         name: "knapp",
         description: "Legg ut «Bli frivillig»-knappen på nytt",
+      },
+      {
+        type: ROLE,
+        name: "adminrolle",
+        description: "Bruk en rolle du har fra før som admin i boten",
+      },
+      {
+        type: ROLE,
+        name: "lederrolle",
+        description: "Bruk en rolle du har fra før som voksen leder",
       },
     ],
   },

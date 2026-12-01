@@ -333,3 +333,10 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 - `kanal`-valget på `/møtemal-ny` brukes bare hvis møtekanalen ikke er satt. Velger du en annen kanal mens møtekanalen er satt, sier boten fra.
 - Vil du tilbake til gammel oppførsel (møtet legges ut der kommandoen kjøres / i malens kanal): `/innstillinger innstilling:Møtekanal verdi:ingen`.
 - Møter som allerede er lagt ut, blir liggende der de er.
+
+## Fase 11: bruk egne admin- og lederroller
+
+- `/oppsett adminrolle:@Admin lederrolle:@Leder` bruker roller du har fra før, i stedet for å lage Frivillig-admin og Voksen leder. Kan kjøres på nytt for å bytte rolle.
+- Hvem kan kjøre `/oppsett` første gang? Den som har Discord-tillatelsen *Administrator* (servereieren har den alltid), eller en rolle som er satt som admin-rolle.
+- Du kan også endre rollene med `/innstillinger innstilling:Discord-rolle: Admin verdi:@Admin`.
+- **Låst ute?** Sett `ADMIN_ROLE_ID` i Lambda (Configuration → Environment variables) til ID-en til rollen din. Den teller alltid i tillegg til rollen i innstillingene, så du kommer inn igjen uten å endre noe i databasen. Det samme gjelder `LEADER_ROLE_ID`.

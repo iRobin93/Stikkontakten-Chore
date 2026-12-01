@@ -314,12 +314,16 @@ const adminRoleId = () =>
   cachedSettings?.adminRoleId ?? process.env.ADMIN_ROLE_ID;
 const leaderRoleId = () =>
   cachedSettings?.leaderRoleId ?? process.env.LEADER_ROLE_ID;
+// Har medlemmet en av rollene? Både rollen i innstillingene og miljøvariabelen teller,
+// så ADMIN_ROLE_ID i Lambda alltid kan brukes til å komme inn igjen.
+const hasAnyRole = (i, ...ids) =>
+  ids.some((id) => id && memberRoles(i).includes(id));
 // Admin = admin-rollen ELLER Discord-tillatelsen «Administrator» (praktisk under oppsett)
 const isAdmin = (i) =>
   (BigInt(i.member?.permissions ?? 0) & 0x8n) !== 0n ||
-  Boolean(adminRoleId() && memberRoles(i).includes(adminRoleId()));
+  hasAnyRole(i, adminRoleId(), process.env.ADMIN_ROLE_ID);
 const isLeader = (i) =>
-  Boolean(leaderRoleId() && memberRoles(i).includes(leaderRoleId()));
+  hasAnyRole(i, leaderRoleId(), process.env.LEADER_ROLE_ID);
 const canManage = (i) => isAdmin(i) || isLeader(i);
 
 /* ============================================================
@@ -5615,6 +5619,11 @@ async function cmdOppsett(i, opts, userId) {
     token: i.token,
     userId,
     postButton: opts.knapp === true,
+    // Valgfritt: bruk roller som finnes fra før i stedet for å lage nye
+    chosenRoles: {
+      ...(opts.adminrolle ? { adminRoleId: opts.adminrolle } : {}),
+      ...(opts.lederrolle ? { leaderRoleId: opts.lederrolle } : {}),
+    },
   });
   if (!started)
     return ephemeral(
@@ -5652,8 +5661,11 @@ async function runSetup(p) {
 
     // ---- Roller ----
     for (const spec of SETUP_ROLES) {
-      let role = roleById.get(settings[spec.key]) ?? null;
-      let how = "fantes fra før";
+      const chosen = p.chosenRoles?.[spec.key];
+      let role = roleById.get(chosen ?? settings[spec.key]) ?? null;
+      let how = chosen && role ? "valgt av deg" : "fantes fra før";
+      if (chosen && !role)
+        warnings.push(`Fant ikke rollen du valgte som ${spec.name}. Bruker standard i stedet.`);
       if (!role) {
         role =
           roles.find(
@@ -5796,6 +5808,10 @@ async function runSetup(p) {
       );
     }
 
+    if (p.chosenRoles?.adminRoleId && ids.adminRoleId === p.chosenRoles.adminRoleId)
+      steps.push(
+        `Alle med <@&${ids.adminRoleId}> er nå admin i boten (kan bruke /oppsett, /innstillinger osv.).`,
+      );
     steps.unshift(
       `Gi deg selv og de andre voksne rollene ${ids.adminRoleId ? `<@&${ids.adminRoleId}>` : "Admin"} og ${ids.leaderRoleId ? `<@&${ids.leaderRoleId}>` : "Voksen leder"} (høyreklikk på personen → Roller). Discord-administratorer regnes som admin uansett.`,
     );
