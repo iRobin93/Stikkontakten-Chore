@@ -337,6 +337,16 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 ## Fase 11: bruk egne admin- og lederroller
 
 - `/oppsett adminrolle:@Admin lederrolle:@Leder` bruker roller du har fra før, i stedet for å lage Frivillig-admin og Voksen leder. Kan kjøres på nytt for å bytte rolle.
-- Hvem kan kjøre `/oppsett` første gang? Den som har Discord-tillatelsen *Administrator* (servereieren har den alltid), eller en rolle som er satt som admin-rolle.
 - Du kan også endre rollene med `/innstillinger innstilling:Discord-rolle: Admin verdi:@Admin`.
 - **Låst ute?** Sett `ADMIN_ROLE_ID` i Lambda (Configuration → Environment variables) til ID-en til rollen din. Den teller alltid i tillegg til rollen i innstillingene, så du kommer inn igjen uten å endre noe i databasen. Det samme gjelder `LEADER_ROLE_ID`.
+
+## Fase 12: første oppsett er åpent for alle
+
+- **Første gang** `/oppsett` kjøres i en server, kan hvem som helst kjøre det. Da slipper du at ingen kommer inn fordi admin-rollen mangler Discord-tillatelsen *Administrator*.
+- Den som kjører det, **blir admin**: velger hen `adminrolle:` som hen har fra før, brukes den. Ellers får hen rollen boten lager (Frivillig-admin).
+- Etterpå er oppsettet **låst**: bare admin kan kjøre `/oppsett` igjen. Admin-kanalen får beskjed om hvem som kjørte det.
+- `@everyone` kan ikke velges som admin- eller lederrolle.
+- Låsen er server-ID-en i innstillingene. Den **åpner seg igjen** når boten brukes i en ny server, så første oppsett der er også åpent.
+- Feiler første oppsett underveis, åpnes låsen igjen så du kan prøve på nytt.
+- **Åpne låsen for hånd** (f.eks. hvis feil person kom først): en admin kjører `/innstillinger innstilling:Server-ID verdi:ingen`. Eller slett feltet `guildId` på raden `CONFIG / SETTINGS` i DynamoDB.
+- Tips: kjør `/oppsett` med en gang etter at boten er invitert, så ingen andre rekker det først.

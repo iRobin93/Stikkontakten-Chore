@@ -5609,15 +5609,59 @@ const setupError = (err, perm) =>
     ? `boten mangler tillatelsen *${perm}*`
     : `Discord svarte ${err.status ?? err.message}`;
 
+// Første oppsett i en server er åpent for alle (ellers kommer ingen inn hvis admin-rollen
+// mangler Discord-tillatelsen «Administrator»). Den som kjører det, låser det og blir admin.
+// Låsen er server-ID-en i innstillingene, så den åpner seg igjen hvis boten flyttes til en ny server.
+async function claimFirstSetup(guildId, userId) {
+  try {
+    await db.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { PK: "CONFIG", SK: "SETTINGS" },
+        UpdateExpression: "SET guildId = :g, setupBy = :u, setupAt = :ts",
+        ConditionExpression: "attribute_not_exists(guildId) OR guildId <> :g",
+        ExpressionAttributeValues: { ":g": guildId, ":u": userId, ":ts": now() },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (err.name === "ConditionalCheckFailedException") return false;
+    throw err;
+  }
+}
+
+// Åpner låsen igjen hvis første oppsett feilet, så man kan prøve på nytt
+async function releaseFirstSetup(guildId, userId) {
+  await db
+    .send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: { PK: "CONFIG", SK: "SETTINGS" },
+        UpdateExpression: "REMOVE guildId, setupBy, setupAt",
+        ConditionExpression: "guildId = :g AND setupBy = :u",
+        ExpressionAttributeValues: { ":g": guildId, ":u": userId },
+      }),
+    )
+    .catch(() => {});
+}
+
 async function cmdOppsett(i, opts, userId) {
-  if (!isAdmin(i)) return ephemeral(NO_ACCESS);
   if (!i.guild_id) return ephemeral("Kjør `/oppsett` i serveren, ikke på DM.");
+  let firstRun = false;
+  if (!isAdmin(i)) {
+    firstRun = await claimFirstSetup(i.guild_id, userId);
+    if (!firstRun)
+      return ephemeral(
+        "Oppsettet er allerede gjort i denne serveren, så bare admin kan kjøre det igjen.",
+      );
+  }
   const started = await dispatchAsync({
     job: "setup",
     guildId: i.guild_id,
     appId: i.application_id,
     token: i.token,
     userId,
+    firstRun, // kjørt av en uten admin-tilgang: gi hen admin-rollen og logg det
     postButton: opts.knapp === true,
     // Valgfritt: bruk roller som finnes fra før i stedet for å lage nye
     chosenRoles: {
@@ -5625,10 +5669,12 @@ async function cmdOppsett(i, opts, userId) {
       ...(opts.lederrolle ? { leaderRoleId: opts.lederrolle } : {}),
     },
   });
-  if (!started)
+  if (!started) {
+    if (firstRun) await releaseFirstSetup(i.guild_id, userId);
     return ephemeral(
       "Jeg klarte ikke å starte oppsettet. Sjekk at Lambdaen har tillatelsen `lambda:InvokeFunction` (se SETUP.md).",
     );
+  }
   return json({ type: 5, data: { flags: 64 } }); // «Boten tenker …», svaret kommer når jobben er ferdig
 }
 
@@ -5661,7 +5707,11 @@ async function runSetup(p) {
 
     // ---- Roller ----
     for (const spec of SETUP_ROLES) {
-      const chosen = p.chosenRoles?.[spec.key];
+      let chosen = p.chosenRoles?.[spec.key];
+      if (chosen === g) {
+        warnings.push(`@everyone kan ikke brukes som ${spec.name}. Bruker standard i stedet.`);
+        chosen = undefined;
+      }
       let role = roleById.get(chosen ?? settings[spec.key]) ?? null;
       let how = chosen && role ? "valgt av deg" : "fantes fra før";
       if (chosen && !role)
@@ -5775,6 +5825,34 @@ async function runSetup(p) {
     await saveSettings(updates);
     await loadSettings();
 
+    // ---- Første oppsett: den som kjørte det, blir admin, og det logges ----
+    if (p.firstRun) {
+      if (ids.adminRoleId) {
+        const runner = await discord(`/guilds/${g}/members/${p.userId}`).catch(() => null);
+        if (runner && !runner.roles.includes(ids.adminRoleId)) {
+          try {
+            await discord(`/guilds/${g}/members/${p.userId}/roles/${ids.adminRoleId}`, {
+              method: "PUT",
+            });
+            steps.push(`Du har fått rollen <@&${ids.adminRoleId}> og er nå admin i boten.`);
+          } catch (err) {
+            warnings.push(
+              `Fikk ikke gitt deg <@&${ids.adminRoleId}> (${roleErrorHint(err)}). Be servereieren gi deg rollen.`,
+            );
+          }
+        }
+      }
+      steps.push(
+        "Oppsettet er nå låst: bare admin kan kjøre `/oppsett` igjen.",
+      );
+      const adminChannel = updates.adminChannelId ?? settings.adminChannelId;
+      if (adminChannel)
+        await postToChannel(adminChannel, {
+          content: `🛠️ <@${p.userId}> kjørte første oppsett av boten og ble admin. Var det ikke meningen? Fjern rollen fra hen og bytt admin-rolle med \`/oppsett adminrolle:\`.`,
+          allowed_mentions: { parse: [] },
+        }).catch((e) => console.warn("Kunne ikke logge oppsett", e.message));
+    }
+
     // ---- «Bli frivillig»-knappen ----
     if (updates.volunteerRoleId && updates.volunteerChannelId && (newVolunteerChannel || p.postButton)) {
       try {
@@ -5818,6 +5896,7 @@ async function runSetup(p) {
   } catch (err) {
     console.error("Oppsett feilet:", err);
     fatal = err;
+    if (p.firstRun) await releaseFirstSetup(g, p.userId);
   }
 
   const description = fatal
