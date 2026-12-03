@@ -375,3 +375,11 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 - Meldingen oppdateres av seg selv: **✅ Fullført av @person** når oppgaven er godkjent, og **fjernet** når den slettes eller en urørt gjentakende oppgave byttes ut. Knappen forsvinner da.
 - Er kanalen ikke satt, legges `/oppgave-ny` ut der kommandoen kjøres, som før. Maler og forslag legges da ikke ut noe sted (de finnes i `/oppgaver`).
 - Oppgaver som fantes før denne oppdateringen, blir ikke lagt ut på nytt.
+
+## Fase 16: boten nevner @Frivillig ved nye oppgaver og møter
+
+- Nye oppgaver i `#frivillig` og nye møter (fra `/møte` og møtemaler) nevner nå Frivillig-rollen, så frivillige får varsel.
+- Når meldingen senere oppdateres (påmeldinger, fullført osv.), varsles det ikke på nytt.
+- Slå av eller på i `/innstillinger`: `taskPingRole` (nye oppgaver) og `meetingPingRole` (nye møter). 1 = på (standard), 0 = av.
+- Påminnelsen før obligatoriske møter har sin egen innstilling (`meetingReminderPing`, se fase 9).
+- Rollen må kunne nevnes for at folk faktisk skal få varsel: slå på «Tillat at alle kan @nevne denne rollen» på Frivillig-rollen, eller gi botens rolle «Nevn @everyone, @here og alle roller». `/oppsett` lager rollen slik.

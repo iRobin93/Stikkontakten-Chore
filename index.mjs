@@ -51,6 +51,8 @@ const DEFAULT_SETTINGS = {
   meetingCheckinAfterMin: 180, // og stenger så mange minutter etter start
   meetingReminderMin: 120, // påminnelse sendes inntil så mange minutter før start (0 = av)
   meetingReminderPing: 1, // obligatoriske møter: nevn Frivillig-rollen i påminnelsen (1 = på)
+  taskPingRole: 1, // nye oppgaver i #frivillig: nevn Frivillig-rollen (1 = på)
+  meetingPingRole: 1, // nye møter: nevn Frivillig-rollen (1 = på)
   untakenAlertDays: 3, // admin-varsel hvis ingen har tatt en oppgave (0 = av)
   // Nivåer (nivå beregnes av totalEarned). Plassholdere – sett dine egne.
   levelVeteranPoints: 100,
@@ -122,6 +124,18 @@ const SETTING_DEFS = {
     max: 1,
     label:
       "Påminnelse for obligatoriske møter: nevn Frivillig-rollen (1 = på)",
+  },
+  taskPingRole: {
+    type: "int",
+    min: 0,
+    max: 1,
+    label: "Nye oppgaver: nevn Frivillig-rollen (1 = på)",
+  },
+  meetingPingRole: {
+    type: "int",
+    min: 0,
+    max: 1,
+    label: "Nye møter: nevn Frivillig-rollen (1 = på)",
   },
   meetingPoints: {
     type: "int",
@@ -949,6 +963,13 @@ async function dropSignup(taskId, userId, { via } = {}) {
 
 /* ---------- Oppgaver legges ut i #frivillig ---------- */
 
+// Nevner Frivillig-rollen i en ny melding hvis innstillingen er på. Redigeringer varsler aldri på nytt.
+function rolePing(settings, key) {
+  const role = settings?.volunteerRoleId;
+  if (!role || settings[key] !== 1) return {};
+  return { content: `<@&${role}>`, allowed_mentions: { roles: [role] } };
+}
+
 // Meldingen for en oppgave i #frivillig. state: "open" | "done" | "deleted"
 function taskAnnouncement(task, state = "open", by = null) {
   const lines = [];
@@ -987,10 +1008,14 @@ function taskAnnouncement(task, state = "open", by = null) {
 // Legger ut en ny oppgave i #frivillig og husker meldingen, så den kan oppdateres senere.
 // Returnerer kanal-ID-en, eller null hvis kanalen ikke er satt eller posting feilet.
 async function announceTask(task, settings) {
-  const channelId = (settings ?? (await loadSettings())).hubChannelId;
+  settings = settings ?? (await loadSettings());
+  const channelId = settings.hubChannelId;
   if (!channelId) return null;
   try {
-    const msg = await postToChannel(channelId, taskAnnouncement(task));
+    const msg = await postToChannel(channelId, {
+      ...taskAnnouncement(task),
+      ...rolePing(settings, "taskPingRole"),
+    });
     await db
       .send(
         new UpdateCommand({
@@ -2814,9 +2839,13 @@ async function cmdMote(i, opts, userId) {
   );
   // Postes som vanlig bot-melding (ikke interaksjonssvar), så den kan redigeres senere.
   // Møtekanalen brukes hvis den er satt, ellers kanalen kommandoen ble kjørt i.
-  const channelId = meetingChannelFor(await loadSettings(), i.channel_id);
+  const settings = await loadSettings();
+  const channelId = meetingChannelFor(settings, i.channel_id);
   try {
-    const msg = await postToChannel(channelId, await renderMeetingFull(meeting));
+    const msg = await postToChannel(channelId, {
+      ...(await renderMeetingFull(meeting)),
+      ...rolePing(settings, "meetingPingRole"),
+    });
     await saveMeetingMessage(id, msg);
   } catch (err) {
     console.error("Kunne ikke poste møtemelding", err.message);
@@ -5470,8 +5499,12 @@ async function spawnMeetingFromTemplate(tpl) {
   if (!r.ok) return null; // noen andre rakk det først
 
   try {
-    const channelId = meetingChannelFor(await loadSettings(), tpl.channelId);
-    const msg = await postToChannel(channelId, await renderMeetingFull(meeting));
+    const settings = await loadSettings();
+    const channelId = meetingChannelFor(settings, tpl.channelId);
+    const msg = await postToChannel(channelId, {
+      ...(await renderMeetingFull(meeting)),
+      ...rolePing(settings, "meetingPingRole"),
+    });
     await saveMeetingMessage(id, msg);
     return { meeting, occ };
   } catch (err) {
