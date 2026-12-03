@@ -947,6 +947,76 @@ async function dropSignup(taskId, userId, { via } = {}) {
  * Ferdigmelding og godkjenning
  * ============================================================ */
 
+/* ---------- Oppgaver legges ut i #frivillig ---------- */
+
+// Meldingen for en oppgave i #frivillig. state: "open" | "done" | "deleted"
+function taskAnnouncement(task, state = "open", by = null) {
+  const lines = [];
+  if (task.description) lines.push(task.description.slice(0, 1000), "");
+  lines.push(
+    `${SIZES[task.size] ?? task.size} · ${task.points} poeng` +
+      (task.deadline ? ` · frist ${fmtDate(task.deadline)}` : ""),
+  );
+  if (state === "done") lines.push("", `✅ Fullført${by ? ` av <@${by}>` : ""}. Takk!`);
+  if (state === "deleted") lines.push("", "🗑️ Oppgaven er fjernet.");
+  return {
+    embeds: [
+      {
+        title:
+          state === "done"
+            ? `✅ ${task.title}`
+            : state === "deleted"
+              ? `~~${task.title}~~`
+              : `📋 Ny oppgave: ${task.title}`,
+        description: lines.join("\n"),
+        color: state === "open" ? 0x5865f2 : state === "done" ? 0x57f287 : 0x99aab5,
+        footer:
+          state === "open"
+            ? { text: "Alle kan melde seg på. Den som først ferdigmelder med /ferdig, får poengene." }
+            : undefined,
+      },
+    ],
+    components:
+      state === "open"
+        ? [{ type: 1, components: [button(1, "🙋 Meld meg på", `signup_pub:${task.id}`)] }]
+        : [],
+    allowed_mentions: { parse: [] },
+  };
+}
+
+// Legger ut en ny oppgave i #frivillig og husker meldingen, så den kan oppdateres senere.
+// Returnerer kanal-ID-en, eller null hvis kanalen ikke er satt eller posting feilet.
+async function announceTask(task, settings) {
+  const channelId = (settings ?? (await loadSettings())).hubChannelId;
+  if (!channelId) return null;
+  try {
+    const msg = await postToChannel(channelId, taskAnnouncement(task));
+    await db
+      .send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: taskKey(task.id),
+          UpdateExpression: "SET announceChannelId = :c, announceMessageId = :m",
+          ExpressionAttributeValues: { ":c": msg.channel_id, ":m": msg.id },
+        }),
+      )
+      .catch((e) => console.warn("Kunne ikke lagre oppgavemelding-ID", e.message));
+    return channelId;
+  } catch (err) {
+    console.warn("Kunne ikke legge ut oppgaven i #frivillig", err.message);
+    return null;
+  }
+}
+
+// Oppdaterer meldingen i #frivillig når oppgaven er fullført eller fjernet (best effort)
+async function updateTaskAnnouncement(task, state, by) {
+  if (!task?.announceChannelId || !task?.announceMessageId) return;
+  await discord(`/channels/${task.announceChannelId}/messages/${task.announceMessageId}`, {
+    method: "PATCH",
+    body: taskAnnouncement(task, state, by),
+  }).catch((e) => console.warn("Kunne ikke oppdatere oppgavemelding", e.message));
+}
+
 const CLAIMED_TEXT =
   "Noen andre har allerede ferdigmeldt denne oppgaven og venter på godkjenning. Blir den ikke godkjent, kan du ferdigmelde den.";
 
@@ -1566,20 +1636,26 @@ async function cmdOppgaveNy(i, opts, userId) {
   }
   const settings = await loadSettings();
   const points = opts.poeng ?? settings[SIZE_SETTING[size]];
+  const task = buildTaskItem({
+    title: opts.tittel,
+    description: opts.beskrivelse,
+    size,
+    points,
+    deadline: opts.frist,
+    createdBy: userId,
+  });
   await db.send(
     new PutCommand({
       TableName: TABLE,
-      Item: buildTaskItem({
-        title: opts.tittel,
-        description: opts.beskrivelse,
-        size,
-        points,
-        deadline: opts.frist,
-        createdBy: userId,
-      }),
+      Item: task,
       ConditionExpression: "attribute_not_exists(PK)",
     }),
   );
+
+  // Legges ut i #frivillig når den er satt (uansett hvor kommandoen kjøres)
+  const posted = await announceTask(task, settings);
+  if (posted)
+    return ephemeral(`✅ Oppgaven **${task.title}** er lagt ut i <#${posted}>.`);
 
   return message({
     content:
@@ -1620,6 +1696,8 @@ async function cmdOppgaveSlett(i, opts, userId) {
       return ephemeral("Oppgaven er allerede fjernet eller lukket.");
     throw err;
   }
+
+  await updateTaskAnnouncement(task, "deleted");
 
   // Avslutt påmeldinger og gi beskjed (best effort)
   const signups = await queryAll({
@@ -1887,6 +1965,13 @@ async function handleComponent(i) {
       if (!isVolunteer(i, gate)) return notVolunteerReply(gate);
       const notice = await signUp(taskId, user.id);
       return updateMessage(await renderTaskList(user.id, notice));
+    }
+
+    case "signup_pub": {
+      // Knappen i #frivillig: svar bare til den som trykket, og la meldingen stå
+      const gate = await loadSettings();
+      if (!isVolunteer(i, gate)) return notVolunteerReply(gate);
+      return ephemeral(await signUp(taskId, user.id));
     }
 
     case "drop": {
@@ -2253,7 +2338,7 @@ const listTemplates = () =>
 // Gamle, urørte oppgaver fra forrige periode fjernes når en ny åpnes
 async function expireIfUntouched(taskId) {
   try {
-    await db.send(
+    const r = await db.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: taskKey(taskId),
@@ -2265,8 +2350,10 @@ async function expireIfUntouched(taskId) {
           ":open": "open",
           ":zero": 0,
         },
+        ReturnValues: "ALL_NEW",
       }),
     );
+    await updateTaskAnnouncement(r.Attributes, "deleted");
   } catch (err) {
     if (err.name !== "ConditionalCheckFailedException") throw err;
   }
@@ -2307,6 +2394,7 @@ async function spawnFromTemplate(tpl, today) {
   ]);
   if (!r.ok) return null;
   if (tpl.lastTaskId) await expireIfUntouched(tpl.lastTaskId);
+  await announceTask(task);
   return task;
 }
 
@@ -3211,6 +3299,7 @@ async function suggestionApprove(i, sugId) {
     },
   ]);
   if (!r.ok) return ephemeral("Dette forslaget er allerede behandlet.");
+  await announceTask(task, settings);
 
   await tryDM(sug.userId, {
     content: `🎉 Forslaget ditt **${sug.title}** ble godkjent og er lagt ut som oppgave (${points} poeng). Takk for ideen!`,
@@ -3522,6 +3611,7 @@ async function afterApproval(r, targetId, { dm = true, photo = true } = {}) {
     job: "afterApproval",
     targetId,
     title: r.task.title,
+    announce: r.task.announceMessageId ? { task: r.task, by: targetId } : undefined,
     others: r.others ?? [], // påmeldte som ikke rakk det: får beskjed om at oppgaven er gjort
     dm: dm
       ? `🎉 **${r.task.title}** er godkjent! Du fikk ${r.award.delta} poeng${awardNote(r.award)}. Takk for innsatsen!`
@@ -3538,6 +3628,8 @@ async function afterApproval(r, targetId, { dm = true, photo = true } = {}) {
 
   // Reserve hvis bakgrunnsjobb ikke kunne startes: gjør det raske her, hopp over bildet
   await Promise.all([
+    payload.announce &&
+      withTimeout(updateTaskAnnouncement(payload.announce.task, "done", targetId), 1000),
     payload.dm && withTimeout(tryDM(targetId, { content: payload.dm }), 1200),
     withTimeout(syncLevel(targetId), 1200),
   ]);
@@ -3558,6 +3650,7 @@ function photoErrorHint(err) {
 }
 
 async function runAfterApproval(p) {
+  if (p.announce) await updateTaskAnnouncement(p.announce.task, "done", p.announce.by);
   for (const u of (p.others ?? []).slice(0, 50))
     await tryDM(u, {
       content: `✅ **${p.title}** er fullført av noen andre, så påmeldingen din er avsluttet. Takk for at du meldte deg! Se flere oppgaver med \`/oppgaver\`.`,

@@ -367,3 +367,11 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 - Oppgavelisten viser hvor mange som er påmeldt, eller at den venter på godkjenning.
 - `/eksport` (oppgaver) har nå kolonnene `påmeldte` og `fullført_av` i stedet for `plasser`, `tatt` og `fullført`.
 - Gamle oppgaver med flere plasser følger de nye reglene fra nå av. Står noen på venteliste fra før, blir de liggende til oppgaven er fullført.
+
+## Fase 15: nye oppgaver legges ut i #frivillig
+
+- Når kanalen for frivillige (`hubChannelId`, `#frivillig` fra `/oppsett`) er satt, legges **alle nye oppgaver** ut der: fra `/oppgave-ny` (uansett hvilken kanal kommandoen kjøres i), fra gjentakende oppgaver (maler) og fra godkjente forslag.
+- Meldingen har knappen **Meld meg på**. Svaret går bare til den som trykker, og meldingen står urørt.
+- Meldingen oppdateres av seg selv: **✅ Fullført av @person** når oppgaven er godkjent, og **fjernet** når den slettes eller en urørt gjentakende oppgave byttes ut. Knappen forsvinner da.
+- Er kanalen ikke satt, legges `/oppgave-ny` ut der kommandoen kjøres, som før. Maler og forslag legges da ikke ut noe sted (de finnes i `/oppgaver`).
+- Oppgaver som fantes før denne oppdateringen, blir ikke lagt ut på nytt.
