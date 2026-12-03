@@ -991,9 +991,13 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
         : "👥 Ingen påmeldt ennå. Bli den første!",
     );
     if (task.claimedBy)
-      lines.push(`📤 <@${task.claimedBy}> har ferdigmeldt, venter på godkjenning.`);
+      lines.push(
+        `📤 <@${task.claimedBy}> har ferdigmeldt${task.claimedWith?.length ? ` sammen med ${mentionList(task.claimedWith)}` : ""}, venter på godkjenning.`,
+      );
   }
-  if (state === "done") lines.push("", `✅ Fullført${by ? ` av <@${by}>` : ""}. Takk!`);
+  const doneBy = [].concat(by ?? []);
+  if (state === "done")
+    lines.push("", `✅ Fullført${doneBy.length ? ` av ${mentionList(doneBy)}` : ""}. Takk!`);
   if (state === "deleted") lines.push("", "🗑️ Oppgaven er fjernet.");
   return {
     embeds: [
@@ -1079,6 +1083,19 @@ async function updateTaskAnnouncement(task, state, by) {
   }).catch((e) => console.warn("Kunne ikke oppdatere oppgavemelding", e.message));
 }
 
+// Deler poengene likt. Resten fordeles én og én fra den som ferdigmeldte (25 på 3 = 9, 8, 8).
+function sharePoints(total, n) {
+  const base = Math.floor(total / n);
+  const rest = total - base * n;
+  return Array.from({ length: n }, (_, k) => base + (k < rest ? 1 : 0));
+}
+
+// «@a», «@a og @b», «@a, @b og @c»
+function mentionList(ids) {
+  const m = ids.map((u) => `<@${u}>`);
+  return m.length <= 1 ? (m[0] ?? "") : `${m.slice(0, -1).join(", ")} og ${m.at(-1)}`;
+}
+
 const CLAIMED_TEXT =
   "Noen andre har allerede ferdigmeldt denne oppgaven og venter på godkjenning. Blir den ikke godkjent, kan du ferdigmelde den.";
 
@@ -1089,7 +1106,7 @@ async function releaseClaim(taskId, userId) {
       new UpdateCommand({
         TableName: TABLE,
         Key: taskKey(taskId),
-        UpdateExpression: "REMOVE claimedBy, claimedAt",
+        UpdateExpression: "REMOVE claimedBy, claimedAt, claimedWith",
         ConditionExpression: "claimedBy = :u",
         ExpressionAttributeValues: { ":u": userId },
       }),
@@ -1131,6 +1148,31 @@ async function cmdFerdig(i, opts, userId) {
       "Admin-kanalen er ikke satt opp ennå. Be en admin bruke `/innstillinger`.",
     );
 
+  // Sammen med: andre påmeldte som gjorde oppgaven, deler poengene
+  const helpers = [...new Set([opts.med1, opts.med2, opts.med3].filter(Boolean))];
+  if (helpers.includes(userId))
+    return ephemeral("Du trenger ikke velge deg selv 🙂 Velg bare de andre som var med.");
+  if (helpers.length) {
+    const hs = await Promise.all(helpers.map((h) => getSignup(taskId, h)));
+    const notIn = helpers.filter((h, k) => hs[k]?.status !== "active");
+    if (notIn.length) {
+      const signed = (
+        await queryAll({
+          KeyConditionExpression: "PK = :p AND begins_with(SK, :s)",
+          ExpressionAttributeValues: { ":p": `TASK#${taskId}`, ":s": "SIGNUP#" },
+        })
+      )
+        .filter((x) => x.status === "active" && x.userId !== userId)
+        .map((x) => x.userId);
+      return ephemeral(
+        `${mentionList(notIn)} er ikke påmeldt **${task.title}** (eller har allerede ferdigmeldt). Bare påmeldte kan dele poengene.\n` +
+          (signed.length
+            ? `Påmeldt nå: ${mentionList(signed)}`
+            : "Ingen andre er påmeldt. Be dem melde seg på først, eller ferdigmeld alene."),
+      );
+    }
+  }
+
   const attachment = opts.bilde
     ? i.data.resolved?.attachments?.[opts.bilde]
     : null;
@@ -1153,6 +1195,7 @@ async function cmdFerdig(i, opts, userId) {
           photoWidth: attachment?.width,
           photoHeight: attachment?.height,
           photoSize: attachment?.size,
+          ...(helpers.length ? { helpers } : {}),
           status: "pending",
           submittedAt: ts,
         },
@@ -1163,16 +1206,24 @@ async function cmdFerdig(i, opts, userId) {
       Update: {
         TableName: TABLE,
         Key: taskKey(taskId),
-        UpdateExpression: "SET claimedBy = :u, claimedAt = :ts",
+        UpdateExpression: "SET claimedBy = :u, claimedAt = :ts, claimedWith = :w",
         ConditionExpression: "#st = :open AND attribute_not_exists(claimedBy)",
         ExpressionAttributeNames: { "#st": "status" },
-        ExpressionAttributeValues: { ":u": userId, ":ts": ts, ":open": "open" },
+        ExpressionAttributeValues: { ":u": userId, ":ts": ts, ":open": "open", ":w": helpers },
       },
     },
+    // De som var med, låses også (kan ikke slippe eller ferdigmelde selv mens den venter)
+    ...helpers.map((h) =>
+      signupUpdate(taskId, h, ["active"], "submitted", { submittedAt: ts, sharedWith: userId }),
+    ),
   ]);
   if (!r.ok)
     return ephemeral(
-      failedAt(r, 2) ? CLAIMED_TEXT : "Noe skjedde samtidig. Prøv igjen om litt 🙂",
+      failedAt(r, 2)
+        ? CLAIMED_TEXT
+        : helpers.some((_, k) => failedAt(r, 3 + k))
+          ? "En av dem du valgte, er ikke påmeldt lenger. Prøv igjen."
+          : "Noe skjedde samtidig. Prøv igjen om litt 🙂",
     );
 
   if (trust) return finishTrusted(task, userId, settings, photoUrl);
@@ -1188,12 +1239,21 @@ async function cmdFerdig(i, opts, userId) {
           description: task.description?.slice(0, 300),
           color: 0xfee75c,
           fields: [
-            { name: "Poeng", value: String(task.points), inline: true },
+            {
+              name: "Poeng",
+              value: helpers.length
+                ? `${task.points} delt på ${helpers.length + 1} (${sharePoints(task.points, helpers.length + 1).join(" + ")})`
+                : String(task.points),
+              inline: true,
+            },
             {
               name: "Størrelse",
               value: SIZES[task.size] ?? task.size,
               inline: true,
             },
+            ...(helpers.length
+              ? [{ name: "Sammen med", value: mentionList(helpers), inline: false }]
+              : []),
           ],
           image: photoUrl ? { url: photoUrl } : undefined,
         },
@@ -1225,6 +1285,7 @@ async function cmdFerdig(i, opts, userId) {
     // Rull tilbake slik at den frivillige kan prøve igjen
     await transact([
       signupUpdate(taskId, userId, ["submitted"], "active"),
+      ...helpers.map((h) => signupUpdate(taskId, h, ["submitted"], "active")),
     ]).catch(() => {});
     await releaseClaim(taskId, userId);
     await db
@@ -1245,7 +1306,7 @@ async function cmdFerdig(i, opts, userId) {
     ? "\n_Husk: bilder skal vise oppgaven, ikke personer._"
     : "";
   return ephemeral(
-    `📤 Takk! **${task.title}** er ferdigmeldt. En admin eller leder ser på den snart.${photoNote}`,
+    `📤 Takk! **${task.title}** er ferdigmeldt${helpers.length ? ` sammen med ${mentionList(helpers)}, og poengene deles når den er godkjent` : ""}. En admin eller leder ser på den snart.${photoNote}`,
   );
 }
 
@@ -1261,7 +1322,7 @@ async function finishTrusted(task, userId, settings, photoUrl) {
     await withTimeout(
       postToChannel(settings.adminChannelId, {
         content:
-          `🤝 <@${userId}> fullførte **${task.title}** og fikk ${r.award.delta} poeng${awardNote(r.award)} (tillitsbasert, ingen godkjenning).\n` +
+          `🤝 <@${userId}> fullførte **${task.title}** og fikk ${r.award.delta} poeng${awardNote(r.award)}${helperText(r)} (tillitsbasert, ingen godkjenning).\n` +
           `_Noe som ikke stemmer? Rett det med \`/poeng-juster\`._`,
         allowed_mentions: { parse: [] },
         embeds: photoUrl
@@ -1276,8 +1337,14 @@ async function finishTrusted(task, userId, settings, photoUrl) {
     ? "\n_Husk: bilder skal vise oppgaven, ikke personer._"
     : "";
   return ephemeral(
-    `🎉 Takk! **${task.title}** er registrert som ferdig, og du fikk ${r.award.delta} poeng${awardNote(r.award)}. Godt jobba!${photoNote}`,
+    `🎉 Takk! **${task.title}** er registrert som ferdig, og du fikk ${r.award.delta} poeng${awardNote(r.award)}${helperText(r)}. Godt jobba!${photoNote}`,
   );
+}
+
+// « · @b fikk 8 og @c fikk 8» når poengene er delt
+function helperText(r) {
+  if (!r.helperAwards?.length) return "";
+  return ` · ${r.helperAwards.map((h) => `<@${h.userId}> fikk ${h.award.delta}`).join(" og ")}`;
 }
 
 async function approveCompletion(taskId, userId, reviewerId) {
@@ -1288,9 +1355,14 @@ async function approveCompletion(taskId, userId, reviewerId) {
   if (!task || !completion)
     return { ok: false, text: "Fant ikke ferdigmeldingen." };
 
-  const award = await computeAward(userId, task.points ?? 0, {
-    attendance: true,
-  });
+  // Delt oppgave: poengene deles likt mellom den som ferdigmeldte og de som var med
+  const helpers = completion.helpers ?? [];
+  const people = [userId, ...helpers];
+  const shares = sharePoints(task.points ?? 0, people.length);
+  const awards = await Promise.all(
+    people.map((u, k) => computeAward(u, shares[k], { attendance: true })),
+  );
+  const award = awards[0];
   const ts = now();
   const items = [
     {
@@ -1312,6 +1384,7 @@ async function approveCompletion(taskId, userId, reviewerId) {
       },
     },
     signupUpdate(taskId, userId, ["submitted"], "done", { doneAt: ts }),
+    ...helpers.map((h) => signupUpdate(taskId, h, ["submitted"], "done", { doneAt: ts })),
     {
       Update: {
         TableName: TABLE,
@@ -1321,17 +1394,19 @@ async function approveCompletion(taskId, userId, reviewerId) {
       },
     },
   ];
-  items.push(
-    ...pointsOps({
-      userId,
-      delta: award.delta,
-      basePoints: award.basePoints,
-      multiplier: award.multiplier,
-      streak: award.streakUpdate,
-      reason: `Fullført oppgave: ${task.title}`,
-      givenBy: reviewerId,
-      taskId,
-    }),
+  people.forEach((u, k) =>
+    items.push(
+      ...pointsOps({
+        userId: u,
+        delta: awards[k].delta,
+        basePoints: awards[k].basePoints,
+        multiplier: awards[k].multiplier,
+        streak: awards[k].streakUpdate,
+        reason: `Fullført oppgave: ${task.title}${helpers.length ? ` (delt på ${people.length})` : ""}`,
+        givenBy: reviewerId,
+        taskId,
+      }),
+    ),
   );
 
   const r = await transact(items);
@@ -1345,13 +1420,14 @@ async function approveCompletion(taskId, userId, reviewerId) {
         TableName: TABLE,
         Key: taskKey(taskId),
         UpdateExpression:
-          "SET #st = :done, completedBy = :u, completedAt = :ts REMOVE GSI1PK, GSI1SK",
+          "SET #st = :done, completedBy = :u, completedWith = :w, completedAt = :ts REMOVE GSI1PK, GSI1SK",
         ConditionExpression: "#st = :open",
         ExpressionAttributeNames: { "#st": "status" },
         ExpressionAttributeValues: {
           ":done": "done",
           ":open": "open",
           ":u": userId,
+          ":w": helpers,
           ":ts": ts,
         },
       }),
@@ -1365,6 +1441,8 @@ async function approveCompletion(taskId, userId, reviewerId) {
     ok: true,
     task,
     award,
+    people,
+    helperAwards: helpers.map((h, k) => ({ userId: h, award: awards[k + 1] })),
     others,
     photoUrl: completion.photoUrl,
     photoMeta: {
@@ -1396,8 +1474,12 @@ async function endOtherSignups(taskId, winnerId) {
 }
 
 async function rejectCompletion(taskId, userId, reviewerId, comment) {
-  const task = await getTask(taskId);
+  const [task, completion] = await Promise.all([
+    getTask(taskId),
+    getItem(completionKey(taskId, userId)),
+  ]);
   if (!task) return { ok: false, text: "Fant ikke oppgaven." };
+  const helpers = completion?.helpers ?? [];
   const ts = now();
   const r = await transact([
     {
@@ -1418,10 +1500,21 @@ async function rejectCompletion(taskId, userId, reviewerId, comment) {
       },
     },
     signupUpdate(taskId, userId, ["submitted"], "active", { rejectedAt: ts }),
+    ...helpers.map((h) => signupUpdate(taskId, h, ["submitted"], "active", { rejectedAt: ts })),
   ]);
   if (!r.ok)
     return { ok: false, handled: true, text: "Denne er allerede behandlet." };
   await releaseClaim(taskId, userId); // andre kan ferdigmelde den nå
+  await Promise.all(
+    helpers.map((h) =>
+      withTimeout(
+        tryDM(h, {
+          content: `↩️ Ferdigmeldingen av **${task.title}** som <@${userId}> sendte inn sammen med deg, ble ikke godkjent. Du er fortsatt påmeldt.`,
+        }),
+        1000,
+      ),
+    ),
+  );
   await withTimeout(refreshTaskAnnouncement(taskId), 1000);
   return { ok: true, task };
 }
@@ -2109,7 +2202,7 @@ async function handleComponent(i) {
           ? " · ℹ️ bildet ble ikke publisert fordi bildekanalen ikke er satt (/innstillinger)"
           : "";
       return updateMessage({
-        content: `✅ Godkjent av <@${user.id}> · <@${targetId}> fikk ${r.award.delta} poeng for **${r.task.title}**${awardNote(r.award)}${photoNote}`,
+        content: `✅ Godkjent av <@${user.id}> · <@${targetId}> fikk ${r.award.delta} poeng for **${r.task.title}**${awardNote(r.award)}${helperText(r)}${photoNote}`,
         embeds: i.message?.embeds ?? [],
         components: [],
       });
@@ -2594,7 +2687,8 @@ async function runWeekly() {
       );
       const byUser = new Map();
       for (const c of done)
-        byUser.set(c.userId, (byUser.get(c.userId) ?? 0) + 1);
+        for (const u of [c.userId, ...(c.helpers ?? [])])
+          byUser.set(u, (byUser.get(u) ?? 0) + 1);
       const top = [...byUser.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
       parts.push(
         `🌟 **Takk til**\n${top.map(([u, n]) => `• <@${u}> (${n} oppgave${n === 1 ? "" : "r"})`).join("\n")}`,
@@ -3680,7 +3774,11 @@ async function afterApproval(r, targetId, { dm = true, photo = true } = {}) {
     job: "afterApproval",
     targetId,
     title: r.task.title,
-    announce: r.task.announceMessageId ? { task: r.task, by: targetId } : undefined,
+    announce: r.task.announceMessageId ? { task: r.task, by: r.people ?? [targetId] } : undefined,
+    helpers: (r.helperAwards ?? []).map((h) => ({
+      userId: h.userId,
+      dm: `🎉 **${r.task.title}** er godkjent! <@${targetId}> ferdigmeldte den sammen med deg, og du fikk ${h.award.delta} poeng${awardNote(h.award)}. Takk for innsatsen!`,
+    })),
     others: r.others ?? [], // påmeldte som ikke rakk det: får beskjed om at oppgaven er gjort
     dm: dm
       ? `🎉 **${r.task.title}** er godkjent! Du fikk ${r.award.delta} poeng${awardNote(r.award)}. Takk for innsatsen!`
@@ -3698,7 +3796,8 @@ async function afterApproval(r, targetId, { dm = true, photo = true } = {}) {
   // Reserve hvis bakgrunnsjobb ikke kunne startes: gjør det raske her, hopp over bildet
   await Promise.all([
     payload.announce &&
-      withTimeout(updateTaskAnnouncement(payload.announce.task, "done", targetId), 1000),
+      withTimeout(updateTaskAnnouncement(payload.announce.task, "done", payload.announce.by), 1000),
+    ...payload.helpers.map((h) => withTimeout(tryDM(h.userId, { content: h.dm }), 1000)),
     payload.dm && withTimeout(tryDM(targetId, { content: payload.dm }), 1200),
     withTimeout(syncLevel(targetId), 1200),
   ]);
@@ -3720,6 +3819,10 @@ function photoErrorHint(err) {
 
 async function runAfterApproval(p) {
   if (p.announce) await updateTaskAnnouncement(p.announce.task, "done", p.announce.by);
+  for (const h of p.helpers ?? []) {
+    await tryDM(h.userId, { content: h.dm });
+    await syncLevel(h.userId).catch(() => {});
+  }
   for (const u of (p.others ?? []).slice(0, 50))
     await tryDM(u, {
       content: `✅ **${p.title}** er fullført av noen andre, så påmeldingen din er avsluttet. Takk for at du meldte deg! Se flere oppgaver med \`/oppgaver\`.`,

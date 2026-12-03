@@ -390,3 +390,13 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 - Listen oppdateres når noen melder seg på eller slipper oppgaven. Når noen ferdigmelder, står det **📤 @person har ferdigmeldt, venter på godkjenning**. Blir den avslått, er den borte igjen.
 - Når oppgaven er godkjent, erstattes listen med **✅ Fullført av @person**.
 - Gjelder oppgaver som legges ut etter fase 15. Eldre oppgaver har ingen melding i `#frivillig` å oppdatere.
+
+## Fase 18: dele poengene på en oppgave
+
+- `/ferdig` har tre nye valg: `med1`, `med2` og `med3`. Velg andre **påmeldte** som gjorde oppgaven sammen med deg. Velger du noen som ikke er påmeldt, sier boten fra og viser hvem som er påmeldt.
+- **Poengene deles likt.** Går det ikke opp, får den som ferdigmeldte det som er til overs først (25 på 3 = 9 + 8 + 8). Hver person får sin egen streak-bonus på sin del.
+- Admin ser i ferdigmeldingen hvem som var med og hvordan poengene deles. Meldingen i `#frivillig` viser «@a har ferdigmeldt sammen med @b og @c».
+- **Godkjent** (eller med en gang i tillitsbasert modus): alle får sin del og en DM, og oppgaven står som «Fullført av @a, @b og @c». Poengloggen viser «(delt på 3)».
+- **Avslått:** alle er påmeldt igjen, og de som var med, får beskjed.
+- De som er valgt, kan ikke slippe oppgaven eller ferdigmelde den selv mens den venter på godkjenning.
+- Ukesoppsummeringens «Takk til» teller alle som var med.

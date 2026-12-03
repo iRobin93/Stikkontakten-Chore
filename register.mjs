@@ -29,6 +29,21 @@ const commands = [
         name: "bilde",
         description: "Bilde av oppgaven (ikke av personer)",
       },
+      {
+        type: USER,
+        name: "med1",
+        description: "Påmeldt som gjorde oppgaven sammen med deg (deler poengene)",
+      },
+      {
+        type: USER,
+        name: "med2",
+        description: "En til som var med",
+      },
+      {
+        type: USER,
+        name: "med3",
+        description: "En til som var med",
+      },
     ],
   },
   { name: "poeng", description: "Se dine poeng" },
