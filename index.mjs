@@ -319,12 +319,14 @@ const leaderRoleId = () =>
 const hasAnyRole = (i, ...ids) =>
   ids.some((id) => id && memberRoles(i).includes(id));
 // Admin = admin-rollen ELLER Discord-tillatelsen «Administrator» (praktisk under oppsett)
-const isAdmin = (i) =>
-  (BigInt(i.member?.permissions ?? 0) & 0x8n) !== 0n ||
-  hasAnyRole(i, adminRoleId(), process.env.ADMIN_ROLE_ID);
 const isLeader = (i) =>
   hasAnyRole(i, leaderRoleId(), process.env.LEADER_ROLE_ID);
-const canManage = (i) => isAdmin(i) || isLeader(i);
+// Voksen leder har samme tilgang som admin (alt: slette, innstillinger, poeng, oppsett osv.)
+const isAdmin = (i) =>
+  (BigInt(i.member?.permissions ?? 0) & 0x8n) !== 0n ||
+  hasAnyRole(i, adminRoleId(), process.env.ADMIN_ROLE_ID) ||
+  isLeader(i);
+const canManage = (i) => isAdmin(i);
 
 /* ============================================================
  * Discord REST
@@ -636,17 +638,14 @@ const MY_STATUS_TEXT = {
   done: "🏅 Fullført av deg",
 };
 
+// Alle kan melde seg på en oppgave. Den som først ferdigmelder (og blir godkjent), får poengene.
 function taskLine(t, myStatus) {
-  const free = Math.max(0, t.slots - t.filledSlots);
-  const spots =
-    free > 0
-      ? `${free} av ${t.slots} ledig${free === 1 ? "" : "e"}`
-      : "full (venteliste)";
+  const n = t.filledSlots ?? 0;
   const parts = [
     `**${t.title}**`,
     SIZES[t.size] ?? t.size,
     `${t.points} poeng`,
-    spots,
+    t.claimedBy ? "📤 ferdigmeldt, venter på godkjenning" : `${n} påmeldt`,
   ];
   if (t.deadline) parts.push(`frist ${fmtDate(t.deadline)}`);
   let line = parts.join(" · ");
@@ -692,12 +691,8 @@ async function renderTaskList(userId, notice = "") {
   );
 
   const buttons = tasks
-    .filter((t) => !mine.has(t.id))
-    .map((t) =>
-      t.filledSlots < t.slots
-        ? button(1, `🙋 Meld meg på: ${t.title}`, `signup:${t.id}`)
-        : button(2, `🕒 Venteliste: ${t.title}`, `signup:${t.id}`),
-    );
+    .filter((t) => !mine.has(t.id) && !t.claimedBy)
+    .map((t) => button(1, `🙋 Meld meg på: ${t.title}`, `signup:${t.id}`));
 
   let description = tasks.map((t) => taskLine(t, mine.get(t.id))).join("\n\n");
   if (more)
@@ -711,7 +706,7 @@ async function renderTaskList(userId, notice = "") {
         description: description.slice(0, 4000),
         color: 0x5865f2,
         footer: {
-          text: "Rekker du ikke en oppgave? Det er helt greit å slippe den.",
+          text: "Alle kan melde seg på. Den som først ferdigmelder med /ferdig, får poengene.",
         },
       },
     ],
@@ -746,7 +741,11 @@ async function renderMine(userId, notice = "") {
   const lines = shown.map((s) => {
     const t = byId.get(s.taskId);
     const when = t.deadline ? ` · frist ${fmtDate(t.deadline)}` : "";
-    return `**${t.title}** · ${t.points} poeng${when}\n${MY_STATUS_TEXT[s.status]}`;
+    const taken =
+      s.status === "active" && t.claimedBy && t.claimedBy !== userId
+        ? "\n⏳ Noen andre har ferdigmeldt denne. Blir den ikke godkjent, kan du fortsatt ta den."
+        : "";
+    return `**${t.title}** · ${t.points} poeng${when}\n${MY_STATUS_TEXT[s.status]}${taken}`;
   });
 
   const buttons = shown
@@ -790,6 +789,8 @@ async function signUp(taskId, userId) {
   const task = await getTask(taskId);
   if (!task || task.status !== "open")
     return "Den oppgaven finnes ikke lenger eller er ikke åpen.";
+  if (task.claimedBy && task.claimedBy !== userId)
+    return "Noen har allerede ferdigmeldt den oppgaven og venter på godkjenning. Blir den ikke godkjent, åpner den seg igjen.";
 
   const existing = await getSignup(taskId, userId);
   if (existing && !["dropped", "cancelled"].includes(existing.status)) {
@@ -807,7 +808,7 @@ async function signUp(taskId, userId) {
     ExpressionAttributeValues: { ":d": "dropped", ":c": "cancelled" },
   };
 
-  if (task.filledSlots < task.slots) {
+  {
     const settings = await loadSettings();
     if (settings.maxActiveTasks > 0) {
       const n = await activeCount(userId);
@@ -821,13 +822,9 @@ async function signUp(taskId, userId) {
         Update: {
           TableName: TABLE,
           Key: taskKey(taskId),
-          UpdateExpression: "ADD #fs :one",
-          ConditionExpression: "#st = :open AND #fs < #sl",
-          ExpressionAttributeNames: {
-            "#fs": "filledSlots",
-            "#sl": "slots",
-            "#st": "status",
-          },
+          UpdateExpression: "ADD #fs :one", // antall påmeldte (ingen øvre grense)
+          ConditionExpression: "#st = :open",
+          ExpressionAttributeNames: { "#fs": "filledSlots", "#st": "status" },
           ExpressionAttributeValues: { ":one": 1, ":open": "open" },
         },
       },
@@ -841,26 +838,15 @@ async function signUp(taskId, userId) {
     ]);
     if (r.ok) {
       const dl = task.deadline ? ` Fristen er ${fmtDate(task.deadline)}.` : "";
-      return `🙌 Du er påmeldt **${task.title}**!${dl} Når du er ferdig, bruker du \`/ferdig\`.`;
+      const others = task.filledSlots ?? 0;
+      const race = others
+        ? ` ${others} ${others === 1 ? "annen" : "andre"} er også påmeldt, og den som først ferdigmelder, får poengene.`
+        : "";
+      return `🙌 Du er påmeldt **${task.title}**!${dl}${race} Når du er ferdig, bruker du \`/ferdig\`.`;
     }
     if (failedAt(r, 1)) return "Du er allerede påmeldt den oppgaven 🙂";
-    // Ellers ble den full mens vi holdt på → gå videre til venteliste
+    return "Den oppgaven er ikke åpen lenger.";
   }
-
-  try {
-    await db.send(
-      new PutCommand({
-        TableName: TABLE,
-        Item: signupItem(taskId, userId, "waitlist", ts),
-        ...putCondition,
-      }),
-    );
-  } catch (err) {
-    if (err.name === "ConditionalCheckFailedException")
-      return "Du er allerede påmeldt den oppgaven 🙂";
-    throw err;
-  }
-  return `🕒 **${task.title}** er full, så du står nå på venteliste. Du får en DM hvis det blir plass!`;
 }
 
 // Finn eldste på venteliste som har plass til flere aktive oppgaver
@@ -961,6 +947,27 @@ async function dropSignup(taskId, userId, { via } = {}) {
  * Ferdigmelding og godkjenning
  * ============================================================ */
 
+const CLAIMED_TEXT =
+  "Noen andre har allerede ferdigmeldt denne oppgaven og venter på godkjenning. Blir den ikke godkjent, kan du ferdigmelde den.";
+
+// Åpner oppgaven for andre igjen (etter avslag eller hvis ferdigmeldingen ikke gikk gjennom)
+async function releaseClaim(taskId, userId) {
+  await db
+    .send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: taskKey(taskId),
+        UpdateExpression: "REMOVE claimedBy, claimedAt",
+        ConditionExpression: "claimedBy = :u",
+        ExpressionAttributeValues: { ":u": userId },
+      }),
+    )
+    .catch((e) => {
+      if (e.name !== "ConditionalCheckFailedException")
+        console.warn("Kunne ikke åpne oppgaven igjen", e.message);
+    });
+}
+
 async function cmdFerdig(i, opts, userId) {
   const gate = await loadSettings();
   if (!isVolunteer(i, gate)) return notVolunteerReply(gate);
@@ -982,6 +989,10 @@ async function cmdFerdig(i, opts, userId) {
 
   const [task, settings] = await Promise.all([getTask(taskId), loadSettings()]);
   if (!task) return ephemeral("Fant ikke oppgaven.");
+  if (task.status !== "open")
+    return ephemeral("Den oppgaven er allerede fullført av noen andre.");
+  if (task.claimedBy && task.claimedBy !== userId)
+    return ephemeral(CLAIMED_TEXT);
   const trust = settings.taskTrustMode === 1;
   if (!trust && !settings.adminChannelId)
     return ephemeral(
@@ -1015,8 +1026,22 @@ async function cmdFerdig(i, opts, userId) {
         },
       },
     },
+    // Den første som ferdigmelder, «låser» oppgaven til den er godkjent eller avslått
+    {
+      Update: {
+        TableName: TABLE,
+        Key: taskKey(taskId),
+        UpdateExpression: "SET claimedBy = :u, claimedAt = :ts",
+        ConditionExpression: "#st = :open AND attribute_not_exists(claimedBy)",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":u": userId, ":ts": ts, ":open": "open" },
+      },
+    },
   ]);
-  if (!r.ok) return ephemeral("Noe skjedde samtidig. Prøv igjen om litt 🙂");
+  if (!r.ok)
+    return ephemeral(
+      failedAt(r, 2) ? CLAIMED_TEXT : "Noe skjedde samtidig. Prøv igjen om litt 🙂",
+    );
 
   if (trust) return finishTrusted(task, userId, settings, photoUrl);
 
@@ -1068,6 +1093,7 @@ async function cmdFerdig(i, opts, userId) {
     await transact([
       signupUpdate(taskId, userId, ["submitted"], "active"),
     ]).catch(() => {});
+    await releaseClaim(taskId, userId);
     await db
       .send(
         new DeleteCommand({
@@ -1178,26 +1204,34 @@ async function approveCompletion(taskId, userId, reviewerId) {
   if (!r.ok)
     return { ok: false, handled: true, text: "Denne er allerede behandlet." };
 
-  // Lukk oppgaven når alle plasser er fullført
+  // Den første som blir godkjent, fullfører oppgaven: lukk den og avslutt de andres påmelding
   await db
     .send(
       new UpdateCommand({
         TableName: TABLE,
         Key: taskKey(taskId),
-        UpdateExpression: "SET #st = :done REMOVE GSI1PK, GSI1SK",
-        ConditionExpression: "#st = :open AND doneCount >= #sl",
-        ExpressionAttributeNames: { "#st": "status", "#sl": "slots" },
-        ExpressionAttributeValues: { ":done": "done", ":open": "open" },
+        UpdateExpression:
+          "SET #st = :done, completedBy = :u, completedAt = :ts REMOVE GSI1PK, GSI1SK",
+        ConditionExpression: "#st = :open",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: {
+          ":done": "done",
+          ":open": "open",
+          ":u": userId,
+          ":ts": ts,
+        },
       }),
     )
     .catch((e) => {
       if (e.name !== "ConditionalCheckFailedException") throw e;
     });
+  const others = await endOtherSignups(taskId, userId);
 
   return {
     ok: true,
     task,
     award,
+    others,
     photoUrl: completion.photoUrl,
     photoMeta: {
       width: completion.photoWidth,
@@ -1205,6 +1239,26 @@ async function approveCompletion(taskId, userId, reviewerId) {
       size: completion.photoSize,
     },
   };
+}
+
+// Avslutter påmeldingen for alle andre når oppgaven er fullført. Returnerer hvem som skal få beskjed.
+async function endOtherSignups(taskId, winnerId) {
+  const signups = await queryAll({
+    KeyConditionExpression: "PK = :p AND begins_with(SK, :s)",
+    ExpressionAttributeValues: { ":p": `TASK#${taskId}`, ":s": "SIGNUP#" },
+  }).catch(() => []);
+  const ended = [];
+  for (const s of signups) {
+    if (s.userId === winnerId || !["active", "waitlist"].includes(s.status))
+      continue;
+    const r = await transact([
+      signupUpdate(taskId, s.userId, [s.status], "cancelled", {
+        cancelledReason: "completed_by_other",
+      }),
+    ]).catch(() => ({ ok: false }));
+    if (r.ok) ended.push(s.userId);
+  }
+  return ended;
 }
 
 async function rejectCompletion(taskId, userId, reviewerId, comment) {
@@ -1233,6 +1287,7 @@ async function rejectCompletion(taskId, userId, reviewerId, comment) {
   ]);
   if (!r.ok)
     return { ok: false, handled: true, text: "Denne er allerede behandlet." };
+  await releaseClaim(taskId, userId); // andre kan ferdigmelde den nå
   return { ok: true, task };
 }
 
@@ -1519,7 +1574,6 @@ async function cmdOppgaveNy(i, opts, userId) {
         description: opts.beskrivelse,
         size,
         points,
-        slots: opts.plasser ?? 1,
         deadline: opts.frist,
         createdBy: userId,
       }),
@@ -1530,9 +1584,10 @@ async function cmdOppgaveNy(i, opts, userId) {
   return message({
     content:
       `📋 **Ny oppgave:** ${opts.tittel}\n` +
-      `${SIZES[size]} · ${points} poeng · ${opts.plasser ?? 1} plass${(opts.plasser ?? 1) === 1 ? "" : "er"}` +
+      (opts.beskrivelse ? `> ${opts.beskrivelse.slice(0, 200)}\n` : "") +
+      `${SIZES[size]} · ${points} poeng` +
       (opts.frist ? ` · frist ${fmtDate(opts.frist)}` : "") +
-      `\nMeld deg på med \`/oppgaver\`!`,
+      `\nMeld deg på med \`/oppgaver\`! Den som først ferdigmelder, får poengene.`,
   });
 }
 
@@ -2161,7 +2216,6 @@ function buildTaskItem({
   description,
   size,
   points,
-  slots = 1,
   deadline,
   createdBy,
   templateId,
@@ -2176,8 +2230,7 @@ function buildTaskItem({
     description,
     size,
     points,
-    slots,
-    filledSlots: 0,
+    filledSlots: 0, // antall påmeldte
     doneCount: 0,
     deadline,
     templateId,
@@ -2229,7 +2282,6 @@ async function spawnFromTemplate(tpl, today) {
     description: tpl.description,
     size: tpl.size,
     points: tpl.points,
-    slots: tpl.slots,
     deadline: tpl.dueDays ? addDays(anchorDate, tpl.dueDays) : undefined,
     createdBy: "system",
     templateId: tpl.id,
@@ -2400,18 +2452,18 @@ async function runWeekly() {
       );
     }
 
-    const remaining = open.filter((t) => t.filledSlots < t.slots);
+    const remaining = open.filter((t) => !t.claimedBy);
     if (remaining.length) {
       const lines = remaining.slice(0, 10).map((t) => {
-        const free = t.slots - t.filledSlots;
-        return `• **${t.title}** – ${free} ledig${free === 1 ? "" : "e"}${t.deadline ? ` (frist ${fmtDate(t.deadline)})` : ""}`;
+        const n = t.filledSlots ?? 0;
+        return `• **${t.title}** – ${n ? `${n} påmeldt` : "ingen påmeldt ennå"}${t.deadline ? ` (frist ${fmtDate(t.deadline)})` : ""}`;
       });
       if (remaining.length > 10) lines.push(`…og ${remaining.length - 10} til`);
       parts.push(
         `📋 **Dette gjenstår**\n${lines.join("\n")}\nTa en med \`/oppgaver\`!`,
       );
     } else {
-      parts.push("📋 Alle oppgaver er tatt. Flott jobba! 🎉");
+      parts.push("📋 Ingen åpne oppgaver igjen. Flott jobba! 🎉");
     }
 
     await postToChannel(channel, {
@@ -2454,7 +2506,6 @@ async function cmdMalNy(i, opts, userId) {
     description: opts.beskrivelse,
     size,
     points: opts.poeng ?? settings[SIZE_SETTING[size]],
-    slots: opts.plasser ?? 1,
     interval: intervall,
     anchorDay: dag,
     dueDays: opts.fristdager,
@@ -2487,7 +2538,7 @@ async function cmdMalListe(i) {
     return ephemeral("Ingen maler ennå. Lag en med `/mal-ny`.");
   const lines = templates.map(
     (t) =>
-      `• **${t.title}** · ${INTERVALS[t.interval]}, ${describeSchedule(t)} · ${SIZES[t.size]} · ${t.points} poeng · ${t.slots} plass${t.slots === 1 ? "" : "er"}`,
+      `• **${t.title}** · ${INTERVALS[t.interval]}, ${describeSchedule(t)} · ${SIZES[t.size]} · ${t.points} poeng`,
   );
   return ephemeral(`**Maler**\n${lines.join("\n")}`.slice(0, 1990));
 }
@@ -3091,7 +3142,6 @@ function suggestionOpenModal(action, sugId) {
           textInputRow("points", "Poeng (tom = standard for størrelsen)", {
             max_length: 5,
           }),
-          textInputRow("slots", "Antall plasser (tom = 1)", { max_length: 2 }),
         ],
       },
     });
@@ -3120,17 +3170,8 @@ async function suggestionApprove(i, sugId) {
     );
   const settings = await loadSettings();
   const pointsRaw = modalValue(i, "points");
-  const slotsRaw = modalValue(i, "slots");
-  if (
-    (pointsRaw && !/^\d{1,5}$/.test(pointsRaw)) ||
-    (slotsRaw && !/^\d{1,2}$/.test(slotsRaw))
-  )
-    return ephemeral(
-      "Poeng og plasser må være hele tall. Trykk Godkjenn og prøv igjen.",
-    );
-  const slots = slotsRaw ? Number(slotsRaw) : 1;
-  if (slots < 1 || slots > 50)
-    return ephemeral("Plasser må være 1–50. Trykk Godkjenn og prøv igjen.");
+  if (pointsRaw && !/^\d{1,5}$/.test(pointsRaw))
+    return ephemeral("Poeng må være et helt tall. Trykk Godkjenn og prøv igjen.");
   const points = pointsRaw ? Number(pointsRaw) : settings[SIZE_SETTING[size]];
 
   const sug = await getItem(suggestionKey(sugId));
@@ -3141,7 +3182,6 @@ async function suggestionApprove(i, sugId) {
     description: sug.description,
     size,
     points,
-    slots,
     createdBy: reviewer,
   });
   const r = await transact([
@@ -3176,7 +3216,7 @@ async function suggestionApprove(i, sugId) {
     content: `🎉 Forslaget ditt **${sug.title}** ble godkjent og er lagt ut som oppgave (${points} poeng). Takk for ideen!`,
   });
   return updateMessage({
-    content: `✅ Godkjent av <@${reviewer}> og publisert som oppgave (${SIZES[size]}, ${points} poeng, ${slots} plass${slots === 1 ? "" : "er"})`,
+    content: `✅ Godkjent av <@${reviewer}> og publisert som oppgave (${SIZES[size]}, ${points} poeng)`,
     embeds: i.message?.embeds ?? [],
     components: [],
   });
@@ -3482,6 +3522,7 @@ async function afterApproval(r, targetId, { dm = true, photo = true } = {}) {
     job: "afterApproval",
     targetId,
     title: r.task.title,
+    others: r.others ?? [], // påmeldte som ikke rakk det: får beskjed om at oppgaven er gjort
     dm: dm
       ? `🎉 **${r.task.title}** er godkjent! Du fikk ${r.award.delta} poeng${awardNote(r.award)}. Takk for innsatsen!`
       : undefined,
@@ -3517,6 +3558,10 @@ function photoErrorHint(err) {
 }
 
 async function runAfterApproval(p) {
+  for (const u of (p.others ?? []).slice(0, 50))
+    await tryDM(u, {
+      content: `✅ **${p.title}** er fullført av noen andre, så påmeldingen din er avsluttet. Takk for at du meldte deg! Se flere oppgaver med \`/oppgaver\`.`,
+    });
   await Promise.all([
     p.dm && tryDM(p.targetId, { content: p.dm }),
     syncLevel(p.targetId).catch((err) =>
@@ -4108,18 +4153,6 @@ async function cmdOppgaveRediger(i, opts, userId) {
     setField("points", opts.poeng);
     labels.push(`poeng → ${opts.poeng}`);
   }
-  if (opts.plasser !== undefined && opts.plasser !== task.slots) {
-    if (opts.plasser < task.filledSlots)
-      return ephemeral(
-        `${task.filledSlots} plass${task.filledSlots === 1 ? " er" : "er er"} allerede tatt eller fullført, så antall plasser kan ikke settes lavere enn det.`,
-      );
-    setField("slots", opts.plasser);
-    labels.push(`plasser → ${opts.plasser}`);
-    names["#fs"] = "filledSlots";
-    values[":ns"] = opts.plasser; // sikrer at ingen tok en plass mens vi redigerte
-    condition += " AND #fs <= :ns";
-    slotsIncreased = opts.plasser > task.slots;
-  }
   if (opts.frist !== undefined) {
     const raw = opts.frist.trim().toLowerCase();
     if (["ingen", "-", "fjern"].includes(raw)) {
@@ -4647,9 +4680,8 @@ async function buildExport(type, { fraIso, toIso }) {
         "tittel",
         "størrelse",
         "poeng",
-        "plasser",
-        "tatt",
-        "fullført",
+        "påmeldte",
+        "fullført_av",
         "status",
         "frist",
         "opprettet",
@@ -4661,9 +4693,8 @@ async function buildExport(type, { fraIso, toIso }) {
         t.title,
         SIZES[t.size] ?? t.size,
         t.points,
-        t.slots,
         t.filledSlots,
-        t.doneCount ?? 0,
+        t.completedBy ?? "",
         t.status,
         t.deadline ?? "",
         osloStamp(t.createdAt),
@@ -4671,8 +4702,8 @@ async function buildExport(type, { fraIso, toIso }) {
         t.createdBy ?? "",
       ]),
       userCol: null,
-      idCols: [0, 10, 11],
-      dateCols: [8, 9],
+      idCols: [0, 5, 9, 10],
+      dateCols: [7, 8],
     };
   }
 
@@ -5611,7 +5642,8 @@ const setupError = (err, perm) =>
 
 // Første oppsett i en server er åpent for alle (ellers kommer ingen inn hvis admin-rollen
 // mangler Discord-tillatelsen «Administrator»). Den som kjører det, låser det og blir admin.
-// Låsen er server-ID-en i innstillingene, så den åpner seg igjen hvis boten flyttes til en ny server.
+// Låst = server-ID-en er denne serveren OG en admin-rolle er lagret. Uten admin-rolle er ingen
+// admin ennå, så da er det fortsatt åpent. I en ny server åpner låsen seg igjen.
 async function claimFirstSetup(guildId, userId) {
   try {
     await db.send(
@@ -5619,8 +5651,14 @@ async function claimFirstSetup(guildId, userId) {
         TableName: TABLE,
         Key: { PK: "CONFIG", SK: "SETTINGS" },
         UpdateExpression: "SET guildId = :g, setupBy = :u, setupAt = :ts",
-        ConditionExpression: "attribute_not_exists(guildId) OR guildId <> :g",
-        ExpressionAttributeValues: { ":g": guildId, ":u": userId, ":ts": now() },
+        ConditionExpression:
+          "attribute_not_exists(guildId) OR guildId <> :g OR attribute_not_exists(adminRoleId) OR attribute_type(adminRoleId, :nul)",
+        ExpressionAttributeValues: {
+          ":g": guildId,
+          ":u": userId,
+          ":ts": now(),
+          ":nul": "NULL",
+        },
       }),
     );
     return true;
@@ -5649,6 +5687,11 @@ async function cmdOppsett(i, opts, userId) {
   if (!i.guild_id) return ephemeral("Kjør `/oppsett` i serveren, ikke på DM.");
   let firstRun = false;
   if (!isAdmin(i)) {
+    // Ellers kunne hvem som helst gi seg selv en rolle med ekte Discord-tillatelser
+    if (opts.adminrolle && !memberRoles(i).includes(opts.adminrolle))
+      return ephemeral(
+        "Du kan bare velge en admin-rolle du har selv. Velg en av dine roller, eller la `adminrolle` stå tom så lager boten en.",
+      );
     firstRun = await claimFirstSetup(i.guild_id, userId);
     if (!firstRun)
       return ephemeral(
@@ -5701,6 +5744,19 @@ async function runSetup(p) {
       0n,
     );
     const has = (bit) => (perms & (PERM.ADMIN | bit)) !== 0n;
+    const missingPerms = [
+      !has(PERM.MANAGE_ROLES) && "Manage Roles",
+      !has(PERM.MANAGE_CHANNELS) && "Manage Channels",
+    ].filter(Boolean);
+    if (missingPerms.length) {
+      const botRoles = mine.length
+        ? mine.map((r) => `<@&${r.id}>`).join(", ")
+        : "ingen roller";
+      steps.push(
+        `**Boten mangler ${missingPerms.map((x) => `*${x}*`).join(" og ")}.** Boten har nå: ${botRoles}. ` +
+          `Slå på tillatelsene for botens rolle i Serverinnstillinger → Roller, eller gi boten en rolle som har dem (f.eks. admin/mod-rollen). Kjør så \`/oppsett\` igjen.`,
+      );
+    }
     const botTop = Math.max(0, ...mine.map((r) => r.position));
     const roleById = new Map(roles.map((r) => [r.id, r]));
     const ids = { everyone: g, bot: me.id };
@@ -5827,26 +5883,43 @@ async function runSetup(p) {
 
     // ---- Første oppsett: den som kjørte det, blir admin, og det logges ----
     if (p.firstRun) {
+      let runnerIsAdmin = false;
       if (ids.adminRoleId) {
         const runner = await discord(`/guilds/${g}/members/${p.userId}`).catch(() => null);
-        if (runner && !runner.roles.includes(ids.adminRoleId)) {
+        if (runner?.roles?.includes(ids.adminRoleId)) runnerIsAdmin = true;
+        else if (runner) {
           try {
             await discord(`/guilds/${g}/members/${p.userId}/roles/${ids.adminRoleId}`, {
               method: "PUT",
             });
+            runnerIsAdmin = true;
             steps.push(`Du har fått rollen <@&${ids.adminRoleId}> og er nå admin i boten.`);
           } catch (err) {
             warnings.push(
-              `Fikk ikke gitt deg <@&${ids.adminRoleId}> (${roleErrorHint(err)}). Be servereieren gi deg rollen.`,
+              `Fikk ikke gitt deg <@&${ids.adminRoleId}> (${roleErrorHint(err)}).`,
             );
           }
         }
       }
-      steps.push(
-        "Oppsettet er nå låst: bare admin kan kjøre `/oppsett` igjen.",
-      );
+      if (!runnerIsAdmin) {
+        // Ingen ble admin: la oppsettet stå åpent så det kan kjøres igjen når tillatelsene er på plass
+        await db
+          .send(
+            new UpdateCommand({
+              TableName: TABLE,
+              Key: { PK: "CONFIG", SK: "SETTINGS" },
+              UpdateExpression: "REMOVE adminRoleId",
+            }),
+          )
+          .catch((e) => console.warn("Kunne ikke åpne oppsettet igjen", e.message));
+        steps.push(
+          "Oppsettet er **ikke** låst, siden ingen ble admin. Du kan kjøre `/oppsett` igjen.",
+        );
+      }
+      if (runnerIsAdmin)
+        steps.push("Oppsettet er nå låst: bare admin kan kjøre `/oppsett` igjen.");
       const adminChannel = updates.adminChannelId ?? settings.adminChannelId;
-      if (adminChannel)
+      if (runnerIsAdmin && adminChannel)
         await postToChannel(adminChannel, {
           content: `🛠️ <@${p.userId}> kjørte første oppsett av boten og ble admin. Var det ikke meningen? Fjern rollen fra hen og bytt admin-rolle med \`/oppsett adminrolle:\`.`,
           allowed_mentions: { parse: [] },
@@ -5890,9 +5963,10 @@ async function runSetup(p) {
       steps.push(
         `Alle med <@&${ids.adminRoleId}> er nå admin i boten (kan bruke /oppsett, /innstillinger osv.).`,
       );
-    steps.unshift(
-      `Gi deg selv og de andre voksne rollene ${ids.adminRoleId ? `<@&${ids.adminRoleId}>` : "Admin"} og ${ids.leaderRoleId ? `<@&${ids.leaderRoleId}>` : "Voksen leder"} (høyreklikk på personen → Roller). Discord-administratorer regnes som admin uansett.`,
-    );
+    if (ids.adminRoleId || ids.leaderRoleId)
+      steps.push(
+        `Gi de andre voksne rollene ${[ids.adminRoleId, ids.leaderRoleId].filter(Boolean).map((r) => `<@&${r}>`).join(" eller ")} (høyreklikk på personen → Roller). Discord-administratorer regnes som admin uansett.`,
+      );
   } catch (err) {
     console.error("Oppsett feilet:", err);
     fatal = err;
@@ -5915,12 +5989,17 @@ async function runSetup(p) {
         "_Kjører du `/oppsett` igjen, lages bare det som mangler. Ingenting slettes eller endres._",
       ].join("\n");
 
+  const incomplete = [...roleLines, ...channelLines].some((l) => l.includes("❌"));
   const payload = {
     embeds: [
       {
-        title: fatal ? "Oppsett" : "✅ Oppsett ferdig",
+        title: fatal
+          ? "Oppsett"
+          : incomplete
+            ? "⚠️ Oppsett ikke fullført"
+            : "✅ Oppsett ferdig",
         description: description.slice(0, 4000),
-        color: fatal ? 0xed4245 : 0x57f287,
+        color: fatal ? 0xed4245 : incomplete ? 0xfee75c : 0x57f287,
       },
     ],
     allowed_mentions: { parse: [] },

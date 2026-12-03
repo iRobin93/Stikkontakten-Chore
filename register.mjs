@@ -112,13 +112,6 @@ const commands = [
       },
       {
         type: STRING,
-        name: "beskrivelse",
-        description: "Hva må gjøres?",
-        required: true,
-        max_length: 300,
-      },
-      {
-        type: STRING,
         name: "størrelse",
         description: "Hvor stor er oppgaven?",
         required: true,
@@ -129,11 +122,10 @@ const commands = [
         ],
       },
       {
-        type: INTEGER,
-        name: "plasser",
-        description: "Antall plasser (standard 1)",
-        min_value: 1,
-        max_value: 50,
+        type: STRING,
+        name: "beskrivelse",
+        description: "Hva må gjøres? (valgfritt)",
+        max_length: 300,
       },
       {
         type: INTEGER,
@@ -184,13 +176,6 @@ const commands = [
       },
       {
         type: INTEGER,
-        name: "plasser",
-        description: "Nytt antall plasser",
-        min_value: 1,
-        max_value: 50,
-      },
-      {
-        type: INTEGER,
         name: "poeng",
         description: "Nye poeng",
         min_value: 0,
@@ -205,7 +190,7 @@ const commands = [
   },
   {
     name: "oppgave-slett",
-    description: "Fjern en åpen oppgave (admin)",
+    description: "Fjern en åpen oppgave (admin/leder)",
     options: [
       {
         type: STRING,
@@ -218,7 +203,7 @@ const commands = [
   },
   {
     name: "poeng-juster",
-    description: "Juster en brukers poeng (admin)",
+    description: "Juster en brukers poeng (admin/leder)",
     options: [
       { type: USER, name: "bruker", description: "Hvem?", required: true },
       {
@@ -240,7 +225,7 @@ const commands = [
   },
   {
     name: "logg",
-    description: "Se poenglogg for en bruker (admin)",
+    description: "Se poenglogg for en bruker (admin/leder)",
     options: [
       { type: USER, name: "bruker", description: "Hvem?", required: true },
     ],
@@ -255,13 +240,6 @@ const commands = [
         description: "Kort tittel",
         required: true,
         max_length: 80,
-      },
-      {
-        type: STRING,
-        name: "beskrivelse",
-        description: "Hva må gjøres?",
-        required: true,
-        max_length: 300,
       },
       {
         type: STRING,
@@ -295,11 +273,10 @@ const commands = [
         max_value: 28,
       },
       {
-        type: INTEGER,
-        name: "plasser",
-        description: "Antall plasser (standard 1)",
-        min_value: 1,
-        max_value: 50,
+        type: STRING,
+        name: "beskrivelse",
+        description: "Hva må gjøres? (valgfritt)",
+        max_length: 300,
       },
       {
         type: INTEGER,
@@ -320,7 +297,7 @@ const commands = [
   { name: "mal-liste", description: "Se alle maler (admin/leder)" },
   {
     name: "mal-slett",
-    description: "Slett en mal (admin)",
+    description: "Slett en mal (admin/leder)",
     options: [
       {
         type: STRING,
@@ -369,7 +346,7 @@ const commands = [
   },
   {
     name: "eksport",
-    description: "Eksporter data til CSV (admin)",
+    description: "Eksporter data til CSV (admin/leder)",
     options: [
       {
         type: STRING,
@@ -412,7 +389,7 @@ const commands = [
   },
   {
     name: "frivillig-knapp",
-    description: "Legg ut «Bli frivillig»-knappen i denne kanalen (admin)",
+    description: "Legg ut «Bli frivillig»-knappen i denne kanalen (admin/leder)",
     options: [
       {
         type: STRING,
@@ -424,7 +401,7 @@ const commands = [
   },
   {
     name: "frivillig-synk",
-    description: "Gi Frivillig-rollen til alle som allerede har poeng (admin)",
+    description: "Gi Frivillig-rollen til alle som allerede har poeng (admin/leder)",
   },
   {
     name: "møtemal-ny",
@@ -513,7 +490,7 @@ const commands = [
   { name: "møtemal-liste", description: "Se alle møtemaler (admin/leder)" },
   {
     name: "møtemal-slett",
-    description: "Slett en møtemal (admin)",
+    description: "Slett en møtemal (admin/leder)",
     options: [
       {
         type: STRING,
@@ -526,7 +503,7 @@ const commands = [
   },
   {
     name: "oppsett",
-    description: "Lag rollene og kanalene boten trenger (admin)",
+    description: "Lag rollene og kanalene boten trenger (admin/leder)",
     options: [
       {
         type: BOOLEAN,
@@ -547,7 +524,7 @@ const commands = [
   },
   {
     name: "innstillinger",
-    description: "Se eller endre innstillinger (admin)",
+    description: "Se eller endre innstillinger (admin/leder)",
     options: [
       {
         type: STRING,

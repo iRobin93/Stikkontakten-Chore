@@ -282,7 +282,7 @@ Kjør `/oppsett` (admin) én gang etter at boten er invitert. Den lager det som 
 | Rolle | Innstilling | Brukes til |
 | --- | --- | --- |
 | Frivillig-admin | `adminRoleId` | Admin i boten (Discord-administratorer er admin uansett) |
-| Voksen leder | `leaderRoleId` | Leder i boten |
+| Voksen leder | `leaderRoleId` | Samme tilgang som admin i boten |
 | Frivillig | `volunteerRoleId` | Kreves for å samle poeng (se fase 5) |
 | Rekrutt, Veteran, Legende | `roleRecruitId` osv. | Nivåroller |
 
@@ -343,10 +343,27 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 ## Fase 12: første oppsett er åpent for alle
 
 - **Første gang** `/oppsett` kjøres i en server, kan hvem som helst kjøre det. Da slipper du at ingen kommer inn fordi admin-rollen mangler Discord-tillatelsen *Administrator*.
-- Den som kjører det, **blir admin**: velger hen `adminrolle:` som hen har fra før, brukes den. Ellers får hen rollen boten lager (Frivillig-admin).
+- Den som kjører det, **blir admin**: velger hen `adminrolle:` som hen har selv, brukes den. Ellers får hen rollen boten lager (Frivillig-admin). Man kan ikke velge en rolle man ikke har.
 - Etterpå er oppsettet **låst**: bare admin kan kjøre `/oppsett` igjen. Admin-kanalen får beskjed om hvem som kjørte det.
+- Låsen settes bare når noen faktisk ble admin. Mangler boten tillatelser så ingen admin-rolle ble laget, står oppsettet åpent, og rapporten sier hvilke tillatelser og roller boten har.
 - `@everyone` kan ikke velges som admin- eller lederrolle.
-- Låsen er server-ID-en i innstillingene. Den **åpner seg igjen** når boten brukes i en ny server, så første oppsett der er også åpent.
+- Låsen er server-ID-en og admin-rollen i innstillingene. Den **åpner seg igjen** når boten brukes i en ny server, så første oppsett der er også åpent.
 - Feiler første oppsett underveis, åpnes låsen igjen så du kan prøve på nytt.
 - **Åpne låsen for hånd** (f.eks. hvis feil person kom først): en admin kjører `/innstillinger innstilling:Server-ID verdi:ingen`. Eller slett feltet `guildId` på raden `CONFIG / SETTINGS` i DynamoDB.
 - Tips: kjør `/oppsett` med en gang etter at boten er invitert, så ingen andre rekker det først.
+
+## Fase 13: voksne ledere har full tilgang
+
+- Rollen Voksen leder (`leaderRoleId` / `LEADER_ROLE_ID`) har nå **samme tilgang som admin**: slette oppgaver og maler, `/innstillinger`, `/poeng-juster`, `/poenglogg`, `/eksport`, `/oppsett`, `/frivillig-knapp`, `/frivillig-synk` osv.
+- Som admin kan ledere også godkjenne sin egen ferdigmelding (vanlige frivillige kan ikke).
+
+## Fase 14: alle kan melde seg på, først til mølla får poengene
+
+- **Ingen plasser og ingen venteliste:** alle kan melde seg på en oppgave. Valget `plasser` er fjernet fra `/oppgave-ny`, `/mal-ny`, `/oppgave-rediger` og godkjenning av forslag. (Møter har fortsatt `plasser`.)
+- **Beskrivelse er valgfri** på `/oppgave-ny` og `/mal-ny`.
+- **Den første som ferdigmelder, «låser» oppgaven.** Andre som prøver `/ferdig`, får beskjed om at noen allerede har ferdigmeldt, og nye påmeldinger stoppes til den er behandlet.
+  - **Godkjent** (eller med en gang i tillitsbasert modus): oppgaven lukkes, bare den personen får poeng, og alle andre påmeldte får DM om at oppgaven er gjort og at påmeldingen er avsluttet.
+  - **Avslått:** oppgaven åpner seg igjen, så noen andre kan ferdigmelde den.
+- Oppgavelisten viser hvor mange som er påmeldt, eller at den venter på godkjenning.
+- `/eksport` (oppgaver) har nå kolonnene `påmeldte` og `fullført_av` i stedet for `plasser`, `tatt` og `fullført`.
+- Gamle oppgaver med flere plasser følger de nye reglene fra nå av. Står noen på venteliste fra før, blir de liggende til oppgaven er fullført.
