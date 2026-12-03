@@ -383,3 +383,10 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 - Slå av eller på i `/innstillinger`: `taskPingRole` (nye oppgaver) og `meetingPingRole` (nye møter). 1 = på (standard), 0 = av.
 - Påminnelsen før obligatoriske møter har sin egen innstilling (`meetingReminderPing`, se fase 9).
 - Rollen må kunne nevnes for at folk faktisk skal få varsel: slå på «Tillat at alle kan @nevne denne rollen» på Frivillig-rollen, eller gi botens rolle «Nevn @everyone, @here og alle roller». `/oppsett` lager rollen slik.
+
+## Fase 17: påmeldt-liste på oppgavene i #frivillig
+
+- Hver oppgave i `#frivillig` viser hvem som er påmeldt: **👥 Påmeldt (3): @Ola, @Kari, @Per**. Navnene vises uten å varsle noen.
+- Listen oppdateres når noen melder seg på eller slipper oppgaven. Når noen ferdigmelder, står det **📤 @person har ferdigmeldt, venter på godkjenning**. Blir den avslått, er den borte igjen.
+- Når oppgaven er godkjent, erstattes listen med **✅ Fullført av @person**.
+- Gjelder oppgaver som legges ut etter fase 15. Eldre oppgaver har ingen melding i `#frivillig` å oppdatere.

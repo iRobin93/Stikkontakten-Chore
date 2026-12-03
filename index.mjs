@@ -856,6 +856,7 @@ async function signUp(taskId, userId) {
       const race = others
         ? ` ${others} ${others === 1 ? "annen" : "andre"} er også påmeldt, og den som først ferdigmelder, får poengene.`
         : "";
+      await withTimeout(refreshTaskAnnouncement(taskId), 1200);
       return `🙌 Du er påmeldt **${task.title}**!${dl}${race} Når du er ferdig, bruker du \`/ferdig\`.`;
     }
     if (failedAt(r, 1)) return "Du er allerede påmeldt den oppgaven 🙂";
@@ -945,6 +946,7 @@ async function dropSignup(taskId, userId, { via } = {}) {
       };
   }
 
+  await withTimeout(refreshTaskAnnouncement(taskId), 1200);
   if (promoted) {
     await tryDM(promoted.userId, {
       content: `🎉 Det ble ledig plass! Du har fått plassen på **${title}**. Bruk \`/mine-oppgaver\` for å se den, og \`/ferdig\` når du er ferdig.`,
@@ -971,13 +973,26 @@ function rolePing(settings, key) {
 }
 
 // Meldingen for en oppgave i #frivillig. state: "open" | "done" | "deleted"
-function taskAnnouncement(task, state = "open", by = null) {
+// signed: bruker-ID-er som er påmeldt (vises med navn, uten å varsle noen)
+function taskAnnouncement(task, state = "open", by = null, signed = []) {
   const lines = [];
   if (task.description) lines.push(task.description.slice(0, 1000), "");
   lines.push(
     `${SIZES[task.size] ?? task.size} · ${task.points} poeng` +
       (task.deadline ? ` · frist ${fmtDate(task.deadline)}` : ""),
   );
+  if (state === "open") {
+    const shown = signed.slice(0, 40).map((u) => `<@${u}>`).join(", ");
+    const more = signed.length > 40 ? ` og ${signed.length - 40} til` : "";
+    lines.push(
+      "",
+      signed.length
+        ? `👥 **Påmeldt (${signed.length}):** ${shown}${more}`
+        : "👥 Ingen påmeldt ennå. Bli den første!",
+    );
+    if (task.claimedBy)
+      lines.push(`📤 <@${task.claimedBy}> har ferdigmeldt, venter på godkjenning.`);
+  }
   if (state === "done") lines.push("", `✅ Fullført${by ? ` av <@${by}>` : ""}. Takk!`);
   if (state === "deleted") lines.push("", "🗑️ Oppgaven er fjernet.");
   return {
@@ -1030,6 +1045,28 @@ async function announceTask(task, settings) {
   } catch (err) {
     console.warn("Kunne ikke legge ut oppgaven i #frivillig", err.message);
     return null;
+  }
+}
+
+// Oppdaterer påmeldt-listen i meldingen i #frivillig (best effort, kalles etter påmelding/slipp osv.)
+async function refreshTaskAnnouncement(taskId) {
+  try {
+    const task = await getTask(taskId);
+    if (!task?.announceMessageId || task.status !== "open") return;
+    const signups = await queryAll({
+      KeyConditionExpression: "PK = :p AND begins_with(SK, :s)",
+      ExpressionAttributeValues: { ":p": `TASK#${taskId}`, ":s": "SIGNUP#" },
+    });
+    const signed = signups
+      .filter((x) => ["active", "submitted"].includes(x.status))
+      .sort((a, b) => (a.signedUpAt ?? "").localeCompare(b.signedUpAt ?? ""))
+      .map((x) => x.userId);
+    await discord(`/channels/${task.announceChannelId}/messages/${task.announceMessageId}`, {
+      method: "PATCH",
+      body: taskAnnouncement(task, "open", null, signed),
+    });
+  } catch (e) {
+    console.warn("Kunne ikke oppdatere påmeldt-listen", e.message);
   }
 }
 
@@ -1139,6 +1176,7 @@ async function cmdFerdig(i, opts, userId) {
     );
 
   if (trust) return finishTrusted(task, userId, settings, photoUrl);
+  await withTimeout(refreshTaskAnnouncement(taskId), 1000);
 
   try {
     const msg = await postToChannel(settings.adminChannelId, {
@@ -1197,6 +1235,7 @@ async function cmdFerdig(i, opts, userId) {
         }),
       )
       .catch(() => {});
+    await withTimeout(refreshTaskAnnouncement(taskId), 800);
     return ephemeral(
       "Jeg klarte ikke å varsle admin akkurat nå. Prøv igjen om litt 🙏",
     );
@@ -1383,6 +1422,7 @@ async function rejectCompletion(taskId, userId, reviewerId, comment) {
   if (!r.ok)
     return { ok: false, handled: true, text: "Denne er allerede behandlet." };
   await releaseClaim(taskId, userId); // andre kan ferdigmelde den nå
+  await withTimeout(refreshTaskAnnouncement(taskId), 1000);
   return { ok: true, task };
 }
 
