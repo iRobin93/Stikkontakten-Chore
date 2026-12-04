@@ -30,19 +30,9 @@ const commands = [
         description: "Bilde av oppgaven (ikke av personer)",
       },
       {
-        type: USER,
-        name: "med1",
-        description: "Påmeldt som gjorde oppgaven sammen med deg (deler poengene)",
-      },
-      {
-        type: USER,
-        name: "med2",
-        description: "En til som var med",
-      },
-      {
-        type: USER,
-        name: "med3",
-        description: "En til som var med",
+        type: BOOLEAN,
+        name: "ikke_nødvendig",
+        description: "Oppgaven trengtes ikke denne gangen (gir litt poeng for å sjekke)",
       },
     ],
   },
@@ -154,6 +144,11 @@ const commands = [
         name: "frist",
         description: "Frist som ÅÅÅÅ-MM-DD (valgfri)",
       },
+      {
+        type: BOOLEAN,
+        name: "kan_være_unødvendig",
+        description: "Kan meldes «Ikke nødvendig» (f.eks. søppel som ikke er fullt). Gir litt poeng for å sjekke",
+      },
     ],
   },
   {
@@ -200,6 +195,11 @@ const commands = [
         type: STRING,
         name: "frist",
         description: "Ny frist som ÅÅÅÅ-MM-DD, eller «ingen» for å fjerne",
+      },
+      {
+        type: BOOLEAN,
+        name: "kan_være_unødvendig",
+        description: "Kan meldes «Ikke nødvendig» (f.eks. søppel som ikke er fullt). Gir litt poeng for å sjekke",
       },
     ],
   },
@@ -306,6 +306,11 @@ const commands = [
         description: "Frist: antall dager etter at oppgaven åpner",
         min_value: 1,
         max_value: 365,
+      },
+      {
+        type: BOOLEAN,
+        name: "kan_være_unødvendig",
+        description: "Kan meldes «Ikke nødvendig» (f.eks. søppel som ikke er fullt). Gir litt poeng for å sjekke",
       },
     ],
   },

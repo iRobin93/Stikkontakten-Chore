@@ -393,10 +393,40 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 
 ## Fase 18: dele poengene på en oppgave
 
-- `/ferdig` har tre nye valg: `med1`, `med2` og `med3`. Velg andre **påmeldte** som gjorde oppgaven sammen med deg. Velger du noen som ikke er påmeldt, sier boten fra og viser hvem som er påmeldt.
+- Etter `/ferdig` (eller Ferdig-knappen) velger du andre **påmeldte** som gjorde oppgaven sammen med deg (se fase 19).
 - **Poengene deles likt.** Går det ikke opp, får den som ferdigmeldte det som er til overs først (25 på 3 = 9 + 8 + 8). Hver person får sin egen streak-bonus på sin del.
 - Admin ser i ferdigmeldingen hvem som var med og hvordan poengene deles. Meldingen i `#frivillig` viser «@a har ferdigmeldt sammen med @b og @c».
 - **Godkjent** (eller med en gang i tillitsbasert modus): alle får sin del og en DM, og oppgaven står som «Fullført av @a, @b og @c». Poengloggen viser «(delt på 3)».
 - **Avslått:** alle er påmeldt igjen, og de som var med, får beskjed.
 - De som er valgt, kan ikke slippe oppgaven eller ferdigmelde den selv mens den venter på godkjenning.
 - Ukesoppsummeringens «Takk til» teller alle som var med.
+
+## Fase 19: Ferdig-knapp og liste over hvem som var med
+
+- Oppgavemeldingen i `#frivillig` har nå to knapper: **🙋 Meld meg på** og **✅ Ferdig**. Du trenger ikke skrive `/ferdig`.
+- **Hvem var med?** Er andre påmeldt når du trykker Ferdig (eller bruker `/ferdig`), får du et privat spørsmål med en nedtrekksliste over **bare de påmeldte**, med navn. Velg alle som var med (så mange du vil), eller trykk **Bare meg**. Poengene deles likt som i fase 18.
+- Er ingen andre påmeldt, sendes ferdigmeldingen inn med en gang.
+- `med1`–`med3` er fjernet fra `/ferdig`.
+- Knappen kan ikke legge ved bilde. Vil du ha med bilde, bruk `/ferdig bilde:`. Du får samme liste, og bildet blir med.
+- **Redigering oppdaterer meldingen:** `/oppgave-rediger` oppdaterer nå meldingen i `#frivillig` med ny tittel, beskrivelse, poeng og frist.
+
+## Fase 20: stille timer (kl. 21–10)
+
+- **Ingen DM fra boten mellom kl. 21 og 10** (norsk tid, sommer- og vintertid håndteres). DM-er som skulle gått ut da (godkjenninger, avslag, innsjekk osv.), legges i kø og sendes ved første timesjobb etter kl. 10.
+- **Ingen @Frivillig om natta.** Oppgaver og møter som legges ut i stille timer (f.eks. gjentakende oppgaver fra nattjobben kl. 04), legges ut uten å nevne rollen. Ved første timesjobb etter kl. 10 kommer én samlet melding per kanal: «@Frivillig 🌅 Nytt siden i går kveld: **Ta pant**, **Hente vann**».
+- **Møtepåminnelser hoppes over i stille timer** og sendes ved første timesjobb etterpå hvis møtet ikke har startet. (Et møte kl. 09 får derfor ingen påminnelse.)
+- Meldinger i kanaler uten å nevne noen (ukesoppsummering, ferdigmeldinger til admin osv.) går som før, siden de ikke varsler noen.
+- Endre tidene i `/innstillinger`: `quietStart` (fra kl., standard 21) og `quietEnd` (til kl., standard 10). Samme verdi på begge slår stille timer av.
+- Timesjobben kjører én gang i timen, så morgenmeldingene kommer mellom kl. 10.00 og 11.00.
+
+## Fase 21: «Ikke nødvendig» – poeng for å sjekke
+
+- Oppgaver kan merkes **kan være unødvendig** (`kan_være_unødvendig:True` på `/oppgave-ny`, `/mal-ny` eller `/oppgave-rediger`). Passer for f.eks. «Ta søppel» og «Hente vann», der det noen ganger ikke trengs.
+- Da får oppgavemeldingen knappen **✔️ Ikke nødvendig** ved siden av Ferdig. Det går også med `/ferdig ikke_nødvendig:True` (f.eks. med bilde av en halvtom søppelbøtte).
+- **Hver som sjekket, får 15 % av oppgavens poeng** (avrundet, minst 1). Poengene deles *ikke*: velger du to andre i listen, får alle tre 15 % hver. Endre prosenten med `skipPointsPct` i `/innstillinger`.
+- **Teller for streak**, som en vanlig oppgave.
+- Ellers samme flyt som Ferdig: liste over hvem som var med, først til mølla, godkjenning eller tillitsbasert som vanlig. Admin ser at det er meldt «ikke nødvendig». Blir det avslått (f.eks. «søpla var full»), åpner oppgaven seg igjen.
+- Når den er godkjent, står det **«✔️ Sjekket av @Ola og @Kari: ikke nødvendig denne gangen»** på meldingen. Andre påmeldte får beskjed, og poengloggen viser «Sjekket, ikke nødvendig».
+- Gjentakende oppgaver legges ut på sin dag, så ingen kan melde tirsdagens søppel som unødvendig på mandag.
+- Ukesoppsummeringen skiller mellom oppgaver som ble fullført og oppgaver som ble sjekket uten at det trengtes.
+- Oppgaver uten merket kan ikke meldes som ikke nødvendig.
