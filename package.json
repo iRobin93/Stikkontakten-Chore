@@ -9,7 +9,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "check": "node --check index.mjs && node --check register.mjs",
+    "check": "node --check index.mjs && node --check web.mjs && node --check register.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

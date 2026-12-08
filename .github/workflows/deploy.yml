@@ -5,6 +5,7 @@ on:
     branches: [main, develop]
     paths:
       - index.mjs
+      - web.mjs
       - test/**
       - package.json
       - package-lock.json
@@ -34,7 +35,7 @@ jobs:
       # AWS SDK-en følger med Lambda-runtimen, så bare produksjonspakkene tas med i zip-filen
       - run: npm prune --omit=dev
 
-      - run: zip -r bot.zip index.mjs package.json node_modules
+      - run: zip -r bot.zip index.mjs web.mjs package.json node_modules
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:

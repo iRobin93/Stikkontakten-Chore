@@ -435,7 +435,7 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 
 **Må gjøres etter oppdateringen**
 
-1. **Admin-kommandoene er skjult for frivillige.** De vises bare for roller med Discord-tillatelsen *Administrer arrangementer* (Manage Events) eller *Administrator*. Slå på *Administrer arrangementer* for **Frivillig-admin** og **Voksen leder** (Serverinnstillinger → Roller → rollen → Tillatelser). Nye roller fra `/oppsett` får den automatisk hvis boten selv har tillatelsen, og `/oppsett` sier fra hvis en rolle mangler den. Boten sjekker fortsatt rollene selv, så dette handler bare om hva som vises i kommandolisten. Vil du ha det som før: sett GitHub-variabelen `HIDE_ADMIN_COMMANDS` til `0` (Settings → Environments → Dev/Prod → Variables) og kjør «Register Discord commands» på nytt.
+1. **Admin-kommandoene er skjult for frivillige.** De vises bare for roller med Discord-tillatelsen *Administrer meldinger* (Manage Messages) eller *Administrator*. Slå på *Administrer meldinger* for **Frivillig-admin** og **Voksen leder** (Serverinnstillinger → Roller → rollen → Tillatelser, under «Tekstkanaltillatelser»). Gi den ikke til Frivillig-rollen. Nye roller fra `/oppsett` får den automatisk hvis boten selv har tillatelsen, og `/oppsett` sier fra hvis en rolle mangler den. Boten sjekker fortsatt rollene selv, så dette handler bare om hva som vises i kommandolisten. Vil du ha det som før: sett GitHub-variabelen `HIDE_ADMIN_COMMANDS` til `0` (Settings → Environments → Dev/Prod → Variables) og kjør «Register Discord commands» på nytt.
 2. Registrer kommandoene på nytt (skjer automatisk ved push av `register.mjs`), siden `/pause` og `/slett-bruker` er nye.
 3. Ingen nye tabeller, indekser eller IAM-rettigheter. `lambda:InvokeFunction` (se IAM over) brukes nå også av Godkjenn-knappen og `/slett-bruker`.
 
@@ -551,3 +551,62 @@ Frivillige som er på Stikkontakten utenom åpningstid, kan sjekke inn og ut med
 
 - Hvert besøk lagres (inn, ut, antall minutter, og om det var automatisk). `/slett-bruker` sletter også disse.
 - Besøkene er ikke med i `/eksport` ennå.
+
+## Fase 27: nettside for admin og ledere
+
+En nettside der admin og voksne ledere kan gjøre det meste uten slash-kommandoer. Den kjører i samme Lambda som boten, på samme Function URL, under `/admin`. Ingen ny server, database eller hosting.
+
+**Sider**
+
+| Side | Hva du kan gjøre |
+| --- | --- |
+| Oversikt | Hva som venter på godkjenning, hvem som er på huset, åpne oppgaver og neste møter |
+| Godkjenninger | Godkjenne/avslå ferdigmeldinger (med bilde), forslag (med alle valg), ideer og nye besøkende |
+| Oppgaver | Se, lage, redigere og slette oppgaver. Lage og slette gjentakende oppgaver (maler) |
+| Møter | Se kommende møter med påmeldte, oppmøte og forfall. Lage møter og møtemaler, gjøre maler obligatoriske, slette maler |
+| Frivillige | Alle med poeng: poeng, nivå, streak og pause. Per person: poenglogg, justere poeng, sette/oppheve pause, slette alle data |
+| Tilstede | Hvem som er på huset nå (og sjekke dem ut), timer per person og alle besøk siste 7/30/90 dager |
+| Innstillinger | Alle innstillinger på én side, med nedtrekkslister for kanaler og roller |
+
+Alt går gjennom de samme funksjonene som slash-kommandoene og knappene. Reglene er derfor de samme, de frivillige får de samme DM-ene, og meldingene i admin-kanalen oppdateres (knappene forsvinner) når noe behandles på nettsiden.
+
+**Oppsett (én gang)**
+
+1. **Discord Developer Portal** → appen din → **OAuth2**:
+   - Kopier **Client ID** og **Client Secret** (trykk «Reset Secret» hvis den ikke vises).
+   - Under **Redirects**: legg til `https://<din-function-url>/admin/callback`, f.eks. `https://abc123.lambda-url.eu-north-1.on.aws/admin/callback`. Den må være nøyaktig lik, uten skråstrek på slutten.
+2. **Lambda → Configuration → Environment variables**, legg til:
+
+   | Navn | Innhold |
+   | --- | --- |
+   | `DISCORD_CLIENT_ID` | Client ID fra steg 1 (samme som Application ID) |
+   | `DISCORD_CLIENT_SECRET` | Client Secret fra steg 1 |
+   | `WEB_SESSION_SECRET` | Minst 32 tilfeldige tegn. Lag med `openssl rand -hex 32`, eller i PowerShell 7: `$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Fill($b); [Convert]::ToHexString($b)` |
+   | `WEB_BASE_URL` | (valgfri) bare hvis du bruker eget domene i stedet for Function URL-en |
+
+3. Åpne `https://<din-function-url>/admin` og trykk **Logg inn med Discord**.
+
+Mangler noe, viser siden hvilke variabler som mangler. Ingen nye IAM-rettigheter eller DynamoDB-indekser trengs.
+
+**Hvem slipper inn**
+
+- Bare de som har admin- eller lederrollen i serveren (samme roller som boten bruker), eller Discord-tillatelsen *Administrator*. Alle andre får «Ingen tilgang».
+- Rollene sjekkes mot Discord ved hver side (lagres i 3 minutter). Tar du fra noen rollen, mister de tilgangen innen 3 minutter.
+- Innloggingen varer i 4 timer. Husk **Logg ut** på delte PC-er.
+- Discord spør bare om navnet ditt («identify»). Boten lagrer ikke noe fra innloggingen.
+
+**Sikkerhet**
+
+- All tekst fra frivillige escapes, så ingen kan legge inn kode via en oppgavetittel eller idé.
+- Alle skjemaer har en skjult nøkkel (CSRF), så andre nettsider ikke kan sende inn skjemaer på dine vegne.
+- Strenge sikkerhetshoder: ingen JavaScript, siden kan ikke vises i en ramme på andre sider, og ingenting caches.
+- Ideer er anonyme også på nettsiden: avsenderen sendes aldri til nettleseren.
+- Ingen kan godkjenne sitt eget arbeid på nettsiden heller (samme regel som i Discord).
+- Handlinger logges i CloudWatch med bruker-ID.
+
+**Begrensninger**
+
+- Lager du en oppgave mens «Kanal for frivillige» ikke er satt, legges den ikke ut i Discord (den finnes i `/oppgaver`). Siden sier fra.
+- Møter kan ikke slettes (heller ikke i Discord ennå). Eksport finnes fortsatt bare som `/eksport`.
+- Forslag, ideer og gjester sendt inn **før** denne oppdateringen kan behandles på nettsiden, men knappene på den gamle meldingen i admin-kanalen blir stående. Trykker noen på dem, står det at det allerede er behandlet.
+- `/oppsett` finnes ikke på nettsiden. Kjør den i Discord.

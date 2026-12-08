@@ -649,11 +649,11 @@ const commands = [
 ];
 
 // Kommandoer for admin/ledere skjules for frivillige i kommandolisten. De vises for alle med
-// Discord-tillatelsen «Administrer arrangementer» (Manage Events) eller «Administrator».
+// Discord-tillatelsen «Administrer meldinger» (Manage Messages) eller «Administrator».
 // /oppsett gir admin- og lederrollen denne tillatelsen. Boten sjekker uansett rollene selv.
 // /oppsett er ikke med, fordi første oppsett må kunne kjøres av hvem som helst.
 // Sett HIDE_ADMIN_COMMANDS=0 for å vise alle kommandoer for alle (som før).
-const MANAGE_EVENTS = String(1n << 33n);
+const STAFF_PERMISSION = String(1n << 13n); // MANAGE_MESSAGES
 const STAFF = new Set([
   "oppgave-ny",
   "oppgave-rediger",
@@ -679,7 +679,7 @@ const STAFF = new Set([
 ]);
 if (process.env.HIDE_ADMIN_COMMANDS !== "0")
   for (const c of commands)
-    if (STAFF.has(c.name)) c.default_member_permissions = MANAGE_EVENTS;
+    if (STAFF.has(c.name)) c.default_member_permissions = STAFF_PERMISSION;
 
 const { APP_ID, BOT_TOKEN, GUILD_ID } = process.env;
 const url = GUILD_ID

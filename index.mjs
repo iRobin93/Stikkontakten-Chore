@@ -17,6 +17,7 @@ import {
 import { LambdaClient, InvokeCommand } from "@aws-sdk/client-lambda";
 import { randomBytes, randomUUID } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
+import { handleWeb } from "./web.mjs";
 
 /* ============================================================
  * Oppsett
@@ -2416,6 +2417,66 @@ async function cmdLogg(i, opts) {
   );
 }
 
+// Tolker og sjekker en verdi for en innstilling. Gir { value } (null = fjern) eller { error }.
+// Brukes av /innstillinger og av nettsiden.
+function parseSettingValue(key, raw) {
+  const def = SETTING_DEFS[key];
+  if (!def) return { error: "Ukjent innstilling." };
+  const text = String(raw ?? "").trim();
+  if (def.type === "float") {
+    const normalized = text.replace(",", ".");
+    if (!/^\d+(\.\d+)?$/.test(normalized))
+      return { error: `${def.label}: verdien må være et tall, f.eks. 0,1.` };
+    const value = Number(normalized);
+    if (value < def.min || value > def.max)
+      return { error: `${def.label}: verdien må være mellom ${fmtMult(def.min)} og ${fmtMult(def.max)}.` };
+    return { value };
+  }
+  if (def.type === "int") {
+    if (!/^\d+$/.test(text)) return { error: `${def.label}: verdien må være et heltall.` };
+    const value = Number(text);
+    if (value < def.min || value > def.max)
+      return { error: `${def.label}: verdien må være mellom ${def.min} og ${def.max}.` };
+    return { value };
+  }
+  // fjerner innstillingen (standardverdi/miljøvariabel brukes igjen)
+  if (["", "ingen", "-", "av", "fjern"].includes(text.toLowerCase())) return { value: null };
+  const m = text.match(/^(?:<[#@&]*)?(\d{5,25})>?$/); // ID, #kanal eller @rolle
+  if (!m)
+    return {
+      error: `${def.label}: oppgi en ID (eller lim inn #kanal / @rolle). Skriv \`ingen\` for å fjerne innstillingen.`,
+    };
+  return { value: m[1] };
+}
+
+// Lagrer flere innstillinger. null fjerner innstillingen.
+async function applySettings(changes) {
+  const entries = Object.entries(changes);
+  if (!entries.length) return;
+  const names = {};
+  const vals = { ":ts": now() };
+  const sets = ["updatedAt = :ts"];
+  const removes = [];
+  entries.forEach(([k, v], n) => {
+    names[`#k${n}`] = k;
+    if (v === null) removes.push(`#k${n}`);
+    else {
+      vals[`:v${n}`] = v;
+      sets.push(`#k${n} = :v${n}`);
+    }
+  });
+  await db.send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: { PK: "CONFIG", SK: "SETTINGS" },
+      UpdateExpression: `SET ${sets.join(", ")}` + (removes.length ? ` REMOVE ${removes.join(", ")}` : ""),
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: vals,
+    }),
+  );
+  resetSettingsCache();
+}
+
 async function cmdInnstillinger(i, opts) {
   if (!isAdmin(i)) return ephemeral(NO_ACCESS);
   const settings = await loadSettings();
@@ -2452,36 +2513,9 @@ async function cmdInnstillinger(i, opts) {
   if (opts.verdi == null || opts.verdi === "")
     return ephemeral("Oppgi også en verdi.");
 
-  let value;
-  if (def.type === "float") {
-    const normalized = opts.verdi.replace(",", ".");
-    if (!/^\d+(\.\d+)?$/.test(normalized))
-      return ephemeral("Verdien må være et tall, f.eks. 0,1.");
-    value = Number(normalized);
-    if (value < def.min || value > def.max)
-      return ephemeral(
-        `Verdien må være mellom ${fmtMult(def.min)} og ${fmtMult(def.max)}.`,
-      );
-  } else if (def.type === "int") {
-    if (!/^\d+$/.test(opts.verdi))
-      return ephemeral("Verdien må være et heltall.");
-    value = Number(opts.verdi);
-    if (value < def.min || value > def.max)
-      return ephemeral(`Verdien må være mellom ${def.min} og ${def.max}.`);
-  } else {
-    if (
-      ["ingen", "-", "av", "fjern"].includes(opts.verdi.trim().toLowerCase())
-    ) {
-      value = null; // fjerner innstillingen (standardverdi/miljøvariabel brukes igjen)
-    } else {
-      const m = opts.verdi.trim().match(/^(?:<[#@&]*)?(\d{5,25})>?$/); // ID, #kanal eller @rolle
-      if (!m)
-        return ephemeral(
-          "Oppgi en ID (eller lim inn #kanal / @rolle). Skriv `ingen` for å fjerne innstillingen.",
-        );
-      value = m[1];
-    }
-  }
+  const parsed = parseSettingValue(opts.innstilling, opts.verdi);
+  if (parsed.error) return ephemeral(parsed.error);
+  const value = parsed.value;
 
   await db.send(
     new UpdateCommand({
@@ -3935,7 +3969,7 @@ async function cmdForesla(i, opts, userId) {
     canSkip: opts[KEY_SKIP] === true,
   };
   try {
-    await postToChannel(settings.adminChannelId, {
+    const adminMsg = await postToChannel(settings.adminChannelId, {
       content: `💡 Nytt oppgaveforslag fra <@${userId}>`,
       allowed_mentions: { parse: [] },
       embeds: [
@@ -3957,6 +3991,7 @@ async function cmdForesla(i, opts, userId) {
         },
       ],
     });
+    await rememberAdminMessage(suggestionKey(id), adminMsg);
   } catch (err) {
     console.error("Kunne ikke poste forslag", err);
     await db
@@ -4489,6 +4524,21 @@ async function keptPhotoFrom(channelId, messageId) {
   }
 }
 
+// Husker hvilken melding i admin-kanalen et element hører til, så nettsiden kan oppdatere den
+async function rememberAdminMessage(Key, msg) {
+  if (!msg?.id) return;
+  await db
+    .send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key,
+        UpdateExpression: "SET adminChannelId = :c, adminMessageId = :m",
+        ExpressionAttributeValues: { ":c": msg.channel_id, ":m": msg.id },
+      }),
+    )
+    .catch((e) => console.warn("Kunne ikke lagre admin-melding-ID", e.message));
+}
+
 // Starter en bakgrunnsjobb ved å kalle Lambdaen asynkront (svarer med en gang, jobben kjører for seg selv)
 let lambdaClient;
 async function dispatchAsync(payload) {
@@ -4725,7 +4775,7 @@ async function cmdIde(i, opts, userId) {
     }),
   );
   try {
-    await postToChannel(settings.adminChannelId, {
+    const adminMsg = await postToChannel(settings.adminChannelId, {
       content: "💡 Ny anonym idé",
       allowed_mentions: { parse: [] },
       embeds: [{ description: opts.tekst, color: 0xfee75c }],
@@ -4739,6 +4789,7 @@ async function cmdIde(i, opts, userId) {
         },
       ],
     });
+    await rememberAdminMessage({ PK: `IDEA#${id}`, SK: "META" }, adminMsg);
   } catch (err) {
     console.error("Kunne ikke poste idé", err);
     await db
@@ -4911,7 +4962,7 @@ async function cmdNyGjest(i, opts, userId) {
     );
 
   try {
-    await postToChannel(settings.adminChannelId, {
+    const adminMsg = await postToChannel(settings.adminChannelId, {
       content:
         `🎮 <@${userId}> melder at de har tatt med en ny besøkende.` +
         (opts.merknad ? `\nMerknad: ${opts.merknad}` : "") +
@@ -4927,6 +4978,7 @@ async function cmdNyGjest(i, opts, userId) {
         },
       ],
     });
+    await rememberAdminMessage({ PK: `GUEST#${id}`, SK: "META" }, adminMsg);
   } catch (err) {
     console.error("Kunne ikke poste ny-gjest", err);
     await db
@@ -6605,7 +6657,7 @@ const PERM = {
   ATTACH: 1n << 15n,
   HISTORY: 1n << 16n,
   MANAGE_ROLES: 1n << 28n,
-  MANAGE_EVENTS: 1n << 33n, // brukes til å vise admin-kommandoene (se register.mjs)
+  MANAGE_MESSAGES: 1n << 13n, // brukes til å vise admin-kommandoene (se register.mjs)
 };
 const permBits = (...p) => p.reduce((a, b) => a | b, 0n).toString();
 
@@ -6864,11 +6916,11 @@ async function runSetup(p) {
                 },
               }),
             );
-          // Admin/leder får «Administrer arrangementer», så de ser admin-kommandoene i kommandolisten.
+          // Admin/leder får «Administrer meldinger», så de ser admin-kommandoene i kommandolisten.
           // Boten kan bare gi tillatelser den har selv. Har den ikke denne, lages rollen uten.
           role =
-            spec.staff && has(PERM.MANAGE_EVENTS)
-              ? await create(permBits(PERM.MANAGE_EVENTS))
+            spec.staff && has(PERM.MANAGE_MESSAGES)
+              ? await create(permBits(PERM.MANAGE_MESSAGES))
               : await create("0");
           how = "laget nå";
         } catch (err) {
@@ -6884,9 +6936,9 @@ async function runSetup(p) {
       ids[spec.key] = role.id;
       roleLines.push(`• <@&${role.id}>: ${how}`);
       const rolePerms = BigInt(role.permissions ?? 0);
-      if (spec.staff && (rolePerms & (PERM.ADMIN | PERM.MANAGE_EVENTS)) === 0n)
+      if (spec.staff && (rolePerms & (PERM.ADMIN | PERM.MANAGE_MESSAGES)) === 0n)
         warnings.push(
-          `<@&${role.id}> ser ikke admin-kommandoene i kommandolisten. Slå på *Administrer arrangementer* (Manage Events) for rollen i Serverinnstillinger → Roller.`,
+          `<@&${role.id}> ser ikke admin-kommandoene i kommandolisten. Slå på *Administrer meldinger* (Manage Messages) for rollen i Serverinnstillinger → Roller.`,
         );
     }
 
@@ -7661,7 +7713,8 @@ const KEY_ATTRS = new Set(["PK", "SK", "GSI1PK", "GSI1SK", "GSI2PK", "GSI2SK"]);
 
 async function runDeleteUser(p) {
   const uid = p.targetId;
-  const edit = (content) =>
+  const edit = async (content) =>
+    p.token &&
     discord(`/webhooks/${p.appId}/${p.token}/messages/@original`, {
       method: "PATCH",
       body: { content, components: [], allowed_mentions: { parse: [] } },
@@ -7779,6 +7832,338 @@ async function runDeleteUser(p) {
 }
 
 /* ============================================================
+ * Nettsiden for admin og ledere (selve sidene ligger i web.mjs)
+ * Her ligger det nettsiden trenger fra boten: tilgangssjekk mot Discord-rollene, og at
+ * handlinger kjøres gjennom de samme funksjonene som slash-kommandoene og knappene, så
+ * regler, sjekker og Discord-meldinger blir helt like.
+ * ============================================================ */
+
+const STAFF_TTL_MS = 3 * 60000;
+const staffCache = new Map();
+let guildMetaCache = null;
+
+// Serverens eier, roller og kanaler (hurtigbuffer i 5 min)
+async function guildMeta({ fresh = false } = {}) {
+  const g = guildIdOf(await loadSettings());
+  if (!g) return null;
+  if (!fresh && guildMetaCache?.g === g && Date.now() - guildMetaCache.at < 5 * 60000)
+    return guildMetaCache;
+  const [guild, roles, channels] = await Promise.all([
+    discord(`/guilds/${g}`),
+    discord(`/guilds/${g}/roles`),
+    discord(`/guilds/${g}/channels`),
+  ]);
+  guildMetaCache = {
+    g,
+    at: Date.now(),
+    ownerId: guild.owner_id,
+    name: guild.name,
+    roles: roles.filter((r) => r.id !== g && !r.managed).sort((a, b) => b.position - a.position),
+    roleById: new Map(roles.map((r) => [r.id, r])),
+    channels: channels.sort((a, b) => (a.position ?? 0) - (b.position ?? 0)),
+  };
+  return guildMetaCache;
+}
+
+// Er brukeren admin/leder i serveren? Sjekkes mot Discord (hurtigbuffer i 3 min), så det
+// slutter å virke kort tid etter at noen mister rollen.
+async function webStaffCheck(uid) {
+  const settings = await loadSettings();
+  const g = guildIdOf(settings);
+  if (!g) return { ok: false, reason: "noGuild" };
+  const hit = staffCache.get(uid);
+  if (hit && Date.now() - hit.at < STAFF_TTL_MS) return hit.info;
+  let member;
+  try {
+    member = await discord(`/guilds/${g}/members/${uid}`);
+  } catch (err) {
+    if (err.status === 404) {
+      const info = { ok: false, reason: "notMember" };
+      staffCache.set(uid, { at: Date.now(), info });
+      return info;
+    }
+    throw err;
+  }
+  const meta = await guildMeta();
+  const serverAdmin =
+    meta.ownerId === uid ||
+    member.roles.some((r) => (BigInt(meta.roleById.get(r)?.permissions ?? 0) & 0x8n) !== 0n);
+  const staffRole = [adminRoleId(), leaderRoleId(), process.env.ADMIN_ROLE_ID, process.env.LEADER_ROLE_ID]
+    .filter(Boolean)
+    .some((r) => member.roles.includes(r));
+  const info = {
+    ok: serverAdmin || staffRole,
+    reason: serverAdmin || staffRole ? null : "notStaff",
+    user: {
+      id: uid,
+      name: member.nick || member.user?.global_name || member.user?.username || uid,
+      roles: member.roles,
+      permissions: serverAdmin ? "8" : "0",
+    },
+  };
+  staffCache.set(uid, { at: Date.now(), info });
+  return info;
+}
+
+// Lager en «interaksjon» for en innlogget admin/leder, så de vanlige funksjonene kan brukes
+function webInteraction(user, data = {}, message) {
+  return {
+    guild_id: guildIdOf(cachedSettings),
+    channel_id: data.channel_id ?? null,
+    member: {
+      user: { id: user.id, username: user.name },
+      roles: user.roles,
+      permissions: user.permissions,
+    },
+    data,
+    message,
+    application_id: null,
+    token: null,
+  };
+}
+
+const fetchAdminMessage = (ref) =>
+  ref?.channelId && ref?.messageId
+    ? discord(`/channels/${ref.channelId}/messages/${ref.messageId}`).catch(() => null)
+    : Promise.resolve(null);
+
+async function patchAdminMessage(msg, d) {
+  if (!msg) return;
+  await discord(`/channels/${msg.channel_id}/messages/${msg.id}`, {
+    method: "PATCH",
+    body: {
+      content: d.content ?? "",
+      embeds: d.embeds ?? [],
+      components: d.components ?? [],
+      allowed_mentions: { parse: [] },
+    },
+  }).catch((e) => console.warn("Kunne ikke oppdatere admin-meldingen", e.message));
+}
+
+// Kjører en kommando, knapp eller et skjema som om brukeren gjorde det i Discord.
+// ref = { channelId, messageId }: meldingen i admin-kanalen som skal oppdateres (fjerner knappene).
+async function webAct(user, kind, data, ref) {
+  await loadSettings();
+  const msg = await fetchAdminMessage(ref);
+  const i = webInteraction(user, data, msg ?? undefined);
+  const fn = { command: handleCommand, component: handleComponent, modal: handleModal }[kind];
+  const res = await fn(i);
+  const body = JSON.parse(res.body);
+  const d = body.data ?? {};
+  if (body.type === 7) await patchAdminMessage(msg, d);
+  return {
+    changed: body.type === 7,
+    text: d.content || d.embeds?.[0]?.description || "",
+    data: d,
+  };
+}
+
+// Godkjenn en ferdigmelding fra nettsiden (samme regler som knappen, men uten bakgrunnsjobb)
+async function webApproveCompletion(user, taskId, targetId) {
+  await loadSettings();
+  const completion = await getItem(completionKey(taskId, targetId));
+  const msg = await fetchAdminMessage({
+    channelId: completion?.adminChannelId,
+    messageId: completion?.adminMessageId,
+  });
+  const i = webInteraction(user, {}, msg ?? undefined);
+  if (!canManage(i)) return { text: NO_ACCESS };
+  if (await isOwnCompletion(i, taskId, targetId)) return { text: SELF_REVIEW };
+  const res = await approveAndRender(taskId, targetId, user.id, keptEmbeds(msg));
+  if (res.payload) await patchAdminMessage(msg, res.payload);
+  return { changed: Boolean(res.payload && !res.handled), text: res.payload?.content ?? res.text };
+}
+
+// Alt som venter på en admin/leder
+async function webPending() {
+  const open = await queryAll({
+    IndexName: "GSI1",
+    KeyConditionExpression: "GSI1PK = :p",
+    ExpressionAttributeValues: { ":p": "TASKSTATUS#open" },
+  });
+  const claimed = open.filter((t) => t.claimedBy);
+  const completions = (
+    await Promise.all(
+      claimed.map(async (t) => {
+        const c = await getItem(completionKey(t.id, t.claimedBy));
+        if (c?.status !== "pending") return null;
+        const kept = c.photoUrl ? await keptPhotoFrom(c.adminChannelId, c.adminMessageId) : null;
+        return { task: t, completion: c, photo: kept?.url ?? c.photoUrl ?? null };
+      }),
+    )
+  ).filter(Boolean);
+  const [suggestions, ideas, guests] = await Promise.all([
+    scanEntity("SUGGESTION"),
+    scanEntity("IDEA"),
+    scanEntity("GUEST"),
+  ]);
+  return {
+    completions,
+    suggestions: suggestions.filter((x) => x.status === "pending"),
+    // Ideer er anonyme: avsenderen sendes aldri videre til nettsiden
+    ideas: ideas
+      .filter((x) => x.status === "new")
+      .map(({ id, text, createdAt, adminChannelId, adminMessageId }) => ({
+        id,
+        text,
+        createdAt,
+        adminChannelId,
+        adminMessageId,
+      })),
+    guests: guests.filter((x) => x.status === "pending"),
+  };
+}
+
+async function webOpenTasks() {
+  const tasks = await queryAll({
+    IndexName: "GSI1",
+    KeyConditionExpression: "GSI1PK = :p",
+    ExpressionAttributeValues: { ":p": "TASKSTATUS#open" },
+  });
+  return Promise.all(
+    tasks.map(async (t) => {
+      const signups = await queryAll({
+        KeyConditionExpression: "PK = :p AND begins_with(SK, :s)",
+        ExpressionAttributeValues: { ":p": `TASK#${t.id}`, ":s": "SIGNUP#" },
+      });
+      return {
+        ...t,
+        signed: signups.filter((x) => ["active", "submitted"].includes(x.status)).map((x) => x.userId),
+      };
+    }),
+  );
+}
+
+async function webMeetings() {
+  const from = new Date(Date.now() - 12 * 3600000).toISOString();
+  const meetings = await queryAll({
+    IndexName: "GSI1",
+    KeyConditionExpression: "GSI1PK = :p AND GSI1SK >= :a",
+    ExpressionAttributeValues: { ":p": "MEETINGS", ":a": from },
+  });
+  return Promise.all(
+    meetings.slice(0, 50).map(async (m) => ({ ...m, ...(await meetingPeople(m.id)) })),
+  );
+}
+
+async function webVolunteers() {
+  const [profiles, settings] = await Promise.all([
+    scanAll({ FilterExpression: "SK = :p", ExpressionAttributeValues: { ":p": "PROFILE" } }),
+    loadSettings(),
+  ]);
+  const today = todayOslo();
+  return profiles
+    .filter((p) => p.PK.startsWith("USER#"))
+    .map((p) => {
+      const streak = effectiveStreak(p, today, settings);
+      return {
+        id: p.PK.slice(5),
+        points: p.points ?? 0,
+        totalEarned: p.totalEarned ?? 0,
+        level: levelFor(p.totalEarned ?? 0, settings).name,
+        streak,
+        multiplier: multiplierFor(streak, settings),
+        pausedUntil: p.pausedUntil && today < p.pausedUntil ? p.pausedUntil : null,
+      };
+    })
+    .sort((a, b) => b.totalEarned - a.totalEarned);
+}
+
+async function webUserLog(uid, limit = 50) {
+  const { Items = [] } = await db.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: "PK = :p AND begins_with(SK, :l)",
+      ExpressionAttributeValues: { ":p": `USER#${uid}`, ":l": "LOG#" },
+      ScanIndexForward: false,
+      Limit: limit,
+    }),
+  );
+  return Items;
+}
+
+async function webVisits(days = 30) {
+  const fromIso = new Date(Date.now() - days * 86400000).toISOString();
+  return (await scanEntity("VISIT", { field: "checkedInAt", fromIso })).sort((a, b) =>
+    b.checkedInAt.localeCompare(a.checkedInAt),
+  );
+}
+
+// Navn på brukere, med hurtigbuffer på tvers av forespørsler (10 min)
+const webNameCache = new Map();
+let webNameCacheAt = 0;
+async function webNames(ids) {
+  if (Date.now() - webNameCacheAt > 10 * 60000) {
+    webNameCache.clear();
+    webNameCacheAt = Date.now();
+  }
+  await lookupNames(ids.filter(Boolean), webNameCache).catch((e) =>
+    console.warn("Navneoppslag feilet", e.message),
+  );
+  return webNameCache;
+}
+
+// Hvilken melding i admin-kanalen hører et element til (slås opp her, ikke tatt fra skjemaet)
+async function webAdminRef(kind, id, uid) {
+  const Key =
+    kind === "completion"
+      ? completionKey(id, uid)
+      : kind === "suggestion"
+        ? suggestionKey(id)
+        : kind === "idea"
+          ? { PK: `IDEA#${id}`, SK: "META" }
+          : kind === "guest"
+            ? { PK: `GUEST#${id}`, SK: "META" }
+            : null;
+  const item = Key ? await getItem(Key) : null;
+  return item?.adminMessageId ? { channelId: item.adminChannelId, messageId: item.adminMessageId } : null;
+}
+
+async function webDeleteUser(user, targetId) {
+  return runDeleteUser({ targetId, requestedBy: user.id });
+}
+
+async function webCheckOut(uid) {
+  const done = await checkOutUser(uid);
+  if (done) await refreshPresenceBoard().catch(() => {});
+  return done;
+}
+
+const webApi = {
+  loadSettings,
+  resetSettingsCache,
+  SETTING_DEFS,
+  DEFAULT_SETTINGS,
+  parseSettingValue,
+  applySettings,
+  guildIdOf,
+  guildMeta,
+  webStaffCheck,
+  webAct,
+  webApproveCompletion,
+  webAdminRef,
+  webPending,
+  webOpenTasks,
+  webMeetings,
+  webVolunteers,
+  webUserLog,
+  webVisits,
+  webNames,
+  webDeleteUser,
+  webCheckOut,
+  presentNow,
+  listTemplates,
+  listMeetingTemplates,
+  describeSchedule,
+  describeMeetingSchedule,
+  SIZES,
+  INTERVALS,
+  todayOslo,
+  fmtDate,
+  fmtMult,
+};
+
+/* ============================================================
  * Lambda-handler
  * ============================================================ */
 
@@ -7789,6 +8174,10 @@ export const handler = async (event) => {
   if (event.job || event.source === "aws.events") {
     return runJob(event.job ?? "checkin", event);
   }
+
+  // Nettsiden for admin og ledere (web.mjs)
+  const path = event.rawPath ?? "/";
+  if (path === "/admin" || path.startsWith("/admin/")) return handleWeb(event, webApi);
 
   // HTTP fra Discord (Lambda Function URL)
   if (!event.body) return { statusCode: 400, body: "missing body" };
