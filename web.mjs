@@ -73,7 +73,9 @@ const SECURITY_HEADERS = {
   "Cache-Control": "no-store",
   "Content-Security-Policy":
     "default-src 'none'; style-src 'unsafe-inline'; img-src https://cdn.discordapp.com https://media.discordapp.net data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-  "Referrer-Policy": "no-referrer",
+  // same-origin: ingen referrer til andre sider (f.eks. bildelenker), men nettleseren sender riktig
+  // Origin på skjemaer. Med «no-referrer» sendes Origin: null, og alle skjemaer ble avvist.
+  "Referrer-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
 };
@@ -242,8 +244,11 @@ async function route(event, api) {
   };
 
   if (req.method === "POST") {
+    // Skjemaer fra andre nettsider avvises. «null» (personvernutvidelser o.l.) slippes forbi,
+    // siden CSRF-nøkkelen under uansett må stemme.
     const origin = req.headers.origin;
-    if (origin && origin !== req.baseUrl) return respond(403, "Feil opprinnelse");
+    if (origin && origin !== "null" && origin !== req.baseUrl)
+      return respond(403, layout({ title: "Avvist" }, `<div class="card"><h1>Skjemaet ble avvist</h1><p>Det kom fra en annen adresse (${esc(origin)}) enn nettsiden (${esc(req.baseUrl)}). Åpne nettsiden på nytt og prøv igjen. Bruker du eget domene, sett <code>WEB_BASE_URL</code>.</p><p><a href="/admin">Til forsiden</a></p></div>`));
     if (!safeEqual(req.form.get("csrf"), ctx.csrf))
       return redirect(safeBack(req.form.get("back")), [flashCookie("err", "Skjemaet var utløpt. Prøv igjen.")]);
     const action = req.path.replace(/^\/admin\/do\//, "");

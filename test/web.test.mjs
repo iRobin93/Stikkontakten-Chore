@@ -36,3 +36,41 @@ test("økt: gyldig, manipulert og utløpt", () => {
   assert.equal(w.readSession(req(`__Host-stk=${old}.${sig}`), secret), null);
   assert.notEqual(w.csrfFor(secret, s), w.csrfFor(secret, { ...s, sid: "x" }));
 });
+
+test("skjemaer: riktig Origin og «null» godtas, fremmed Origin avvises", async () => {
+  process.env.DISCORD_CLIENT_ID ??= "1";
+  process.env.DISCORD_CLIENT_SECRET ??= "s";
+  const { handleWeb } = await import("../web.mjs");
+  const c = w.sessionCookie(secret, "111111").split(";")[0];
+  const s = w.readSession(req(c), secret);
+  const csrf = w.csrfFor(secret, s);
+  const calls = [];
+  const api = {
+    resetSettingsCache() {},
+    loadSettings: async () => ({}),
+    webStaffCheck: async () => ({ ok: true, user: { id: "111111", name: "L", roles: [], permissions: "8" } }),
+    webCheckOut: async (u) => (calls.push(u), { userId: u }),
+  };
+  const post = (origin) =>
+    handleWeb(
+      {
+        rawPath: "/admin/do/presence-out",
+        cookies: [c],
+        headers: { host: "bot.example", ...(origin ? { origin } : {}) },
+        requestContext: { http: { method: "POST" } },
+        body: new URLSearchParams({ csrf, uid: "222222", back: "/admin/tilstede" }).toString(),
+      },
+      api,
+    );
+  assert.equal((await post("https://bot.example")).statusCode, 303);
+  assert.equal((await post("null")).statusCode, 303);
+  assert.equal((await post(undefined)).statusCode, 303);
+  assert.equal((await post("https://evil.example")).statusCode, 403);
+  assert.equal(calls.length, 3);
+});
+
+test("Referrer-Policy lar nettleseren sende Origin på skjemaer", async () => {
+  const { handleWeb } = await import("../web.mjs");
+  const r = await handleWeb({ rawPath: "/admin", headers: { host: "x" }, requestContext: { http: { method: "GET" } } }, {});
+  assert.equal(r.headers["Referrer-Policy"], "same-origin");
+});
