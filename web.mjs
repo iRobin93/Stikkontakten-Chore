@@ -568,7 +568,7 @@ const SETTING_GROUPS = [
   ["Pause ved uteblivelser", ["noShowLimit", "noShowPauseDays", "noShowWindowDays"]],
   ["Stille timer og innsjekk på huset", ["quietStart", "quietEnd", "presenceAutoOutHour"]],
   ["Bilder", ["photoMaxMb"]],
-  ["Kanaler", ["adminChannelId", "hubChannelId", "meetingChannelId", "presenceChannelId", "summaryChannelId", "fallbackChannelId", "photoChannelId", "shoutoutChannelId", "volunteerChannelId", "categoryId"]],
+  ["Kanaler", ["adminChannelId", "taskChannelId", "hubChannelId", "meetingChannelId", "presenceChannelId", "summaryChannelId", "fallbackChannelId", "photoChannelId", "shoutoutChannelId", "volunteerChannelId", "categoryId"]],
   ["Roller", ["adminRoleId", "leaderRoleId", "volunteerRoleId", "roleRecruitId", "roleVeteranId", "roleLegendId"]],
 ];
 
@@ -817,7 +817,7 @@ async function pageTasks(ctx) {
     ${tasks.length ? `<div class="scroll"><table><tr><th>Oppgave</th><th>Størrelse</th><th>Poeng</th><th>Frist</th><th>Påmeldt</th><th></th></tr>${rows}</table></div>` : '<p class="muted">Ingen åpne oppgaver.</p>'}</div>
   <div class="card"><h2>Ny oppgave</h2>
     <form method="post" action="/admin/do/task-new">${hidden(ctx, "/admin/oppgaver")}${taskFormFields(api)}
-    <button>Lag oppgave</button>${ctx.settings.hubChannelId ? "" : ' <span class="hint">Tips: sett «Kanal for frivillige» i innstillingene, så legges nye oppgaver ut der.</span>'}</form></div>
+    <button>Lag oppgave</button>${api.taskChannelOf(ctx.settings) ? "" : ' <span class="hint">Tips: sett «Oppgavekanal» i innstillingene, så legges nye oppgaver ut der.</span>'}</form></div>
   <div class="card"><h2>Gjentakende oppgaver (maler)</h2>
     ${templates.length ? `<div class="scroll"><table><tr><th>Mal</th><th>Når</th><th>Detaljer</th><th></th></tr>${tplRows}</table></div>` : '<p class="muted">Ingen maler.</p>'}
     <details><summary>Ny mal</summary>
@@ -885,8 +885,8 @@ async function actTaskNew(ctx, form) {
   if (t.err) return t;
   const r = await cmd(ctx, "oppgave-ny", t.opts);
   // Uten kanal for frivillige legges oppgaven ikke ut i Discord (den finnes i /oppgaver)
-  if (!ctx.settings.hubChannelId)
-    return { ok: "✅ Oppgaven er laget og ligger i `/oppgaver`. Den er ikke lagt ut i en kanal, fordi «Kanal for frivillige» ikke er satt i innstillingene." };
+  if (!ctx.api.taskChannelOf(ctx.settings))
+    return { ok: "✅ Oppgaven er laget og ligger i `/oppgaver`. Den er ikke lagt ut i en kanal, fordi «Oppgavekanal» ikke er satt i innstillingene." };
   return fromResult(r);
 }
 

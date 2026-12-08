@@ -638,3 +638,13 @@ Mangler noe, viser siden hvilke variabler som mangler. Ingen nye IAM-rettigheter
 - **Frist på gjentakende oppgaver:** velg «Ingen frist», «Samme dag» eller «1–14 dager etter» (regnet fra dagen oppgaven legges ut), og eventuelt klokkeslett. Eksempel: hver fredag, frist samme dag kl. 21:00.
 - «Samme dag» og klokkeslett finnes bare på nettsiden. `/mal-ny` i Discord har fortsatt bare «fristdager» (1 eller mer).
 - Velgerne bruker ny CSS (`:has`) som virker i alle oppdaterte nettlesere. I veldig gamle nettlesere vises begge dag-listene, og boten bruker den som passer.
+
+## Fase 30: egen kanal for oppgaver (#oppgaver)
+
+- **Kjør `/oppsett` på nytt.** Den lager kanalen `#oppgaver` og lagrer den som «Oppgavekanal» (`taskChannelId`).
+- **Frivillige kan se kanalen og trykke på knappene** (Meld meg på, Ferdig, Ikke nødvendig), men **kan ikke skrive** meldinger eller lage tråder der. Admin, ledere og boten kan skrive.
+- **Alle nye oppgaver legges ut i `#oppgaver`:** fra `/oppgave-ny`, nettsiden, gjentakende oppgaver og godkjente forslag. `#frivillig` blir da fri for oppgaver og kan brukes til prat. Morgenvarselet («Nytt siden i går kveld») for oppgaver kommer også i `#oppgaver`.
+- **Åpne oppgaver flyttes automatisk** når kanalen lages: de legges ut i `#oppgaver` med påmeldt-listen (uten å nevne Frivillig-rollen), og den gamle meldingen i `#frivillig` viser «➡️ Flyttet til #oppgaver» uten knapper.
+- **Har du allerede en kanal som heter `oppgaver`**, tas den i bruk, men `/oppsett` endrer ikke tillatelsene på kanaler som finnes fra før. Gjør det selv: Rediger kanal → Tillatelser → Frivillig: slå **av** *Send meldinger*, *Opprett offentlige tråder*, *Opprett private tråder* og *Send meldinger i tråder*. Slå **på** *Se kanal* og *Les meldingshistorikk*. Åpne oppgaver flyttes ikke i dette tilfellet.
+- **Velg en annen kanal** med «Oppgavekanal» i innstillingene (nettsiden eller `/innstillinger`). Fjerner du den, legges oppgaver i «Kanal for frivillige» igjen, som før.
+- Slash-kommandoene (`/oppgaver`, `/ferdig` osv.) virker fortsatt overalt. Svarene er private, så de roter ikke til kanalen.

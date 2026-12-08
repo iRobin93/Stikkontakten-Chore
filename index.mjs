@@ -96,6 +96,7 @@ const DEFAULT_SETTINGS = {
   adminRoleId: process.env.ADMIN_ROLE_ID ?? null,
   leaderRoleId: process.env.LEADER_ROLE_ID ?? null,
   hubChannelId: null,
+  taskChannelId: null, // egen kanal for oppgaver (bare boten og ledere kan skrive). Ellers brukes hubChannelId
   meetingChannelId: null, // satt = alle møter legges ut her (også fra møtemaler)
   categoryId: null,
   guildId: null,
@@ -315,6 +316,10 @@ const SETTING_DEFS = {
     type: "id",
     kind: "role",
     label: "Discord-rolle: Voksen leder",
+  },
+  taskChannelId: {
+    type: "id",
+    label: "Oppgavekanal (nye oppgaver legges ut her, frivillige kan ikke skrive)",
   },
   hubChannelId: {
     type: "id",
@@ -1230,6 +1235,8 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
       `✔️ Sjekket${doneBy.length ? ` av ${mentionList(doneBy)}` : ""}: ikke nødvendig denne gangen. Takk for at dere sjekket!`,
     );
   if (state === "deleted") lines.push("", "🗑️ Oppgaven er fjernet.");
+  if (state === "moved")
+    lines.push("", `➡️ Flyttet til <#${by}>. Meld deg på og ferdigmeld der.`);
   return {
     embeds: [
       {
@@ -1238,7 +1245,9 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
             ? `${state === "done" ? "✅" : "✔️"} ${task.title}`
             : state === "deleted"
               ? `~~${task.title}~~`
-              : `📋 Ny oppgave: ${task.title}`,
+              : state === "moved"
+                ? `➡️ ${task.title}`
+                : `📋 Ny oppgave: ${task.title}`,
         description: lines.join("\n"),
         color: state === "open" ? 0x5865f2 : state === "done" ? 0x57f287 : state === "skipped" ? 0x95a5a6 : 0x99aab5,
         footer:
@@ -1268,16 +1277,19 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
 
 // Legger ut en ny oppgave i #frivillig og husker meldingen, så den kan oppdateres senere.
 // Returnerer kanal-ID-en, eller null hvis kanalen ikke er satt eller posting feilet.
-async function announceTask(task, settings) {
+// Kanalen nye oppgaver legges ut i: oppgavekanalen, ellers kanalen for frivillige
+const taskChannelOf = (settings) => settings?.taskChannelId || settings?.hubChannelId || null;
+
+async function announceTask(task, settings, { ping = true } = {}) {
   settings = settings ?? (await loadSettings());
-  const channelId = settings.hubChannelId;
+  const channelId = taskChannelOf(settings);
   if (!channelId) return null;
   try {
     const msg = await postToChannel(channelId, {
-      ...taskAnnouncement(task),
-      ...rolePing(settings, "taskPingRole"),
+      ...taskAnnouncement(task, "open", null, task.signedIds ?? []),
+      ...(ping ? rolePing(settings, "taskPingRole") : {}),
     });
-    await queueMorningPing(settings, "taskPingRole", channelId, task.title);
+    if (ping) await queueMorningPing(settings, "taskPingRole", channelId, task.title);
     await db
       .send(
         new UpdateCommand({
@@ -1293,6 +1305,36 @@ async function announceTask(task, settings) {
     console.warn("Kunne ikke legge ut oppgaven i #frivillig", err.message);
     return null;
   }
+}
+
+// Flytter åpne oppgaver til oppgavekanalen: legger dem ut der (uten å nevne Frivillig-rollen)
+// og bytter den gamle meldingen ut med «Flyttet til #oppgaver» uten knapper.
+async function relocateOpenTasks(settings) {
+  const target = taskChannelOf(settings);
+  if (!target) return 0;
+  const open = await queryAll({
+    IndexName: "GSI1",
+    KeyConditionExpression: "GSI1PK = :p",
+    ExpressionAttributeValues: { ":p": "TASKSTATUS#open" },
+  });
+  let moved = 0;
+  for (const task of open) {
+    if (task.announceChannelId === target) continue;
+    const signups = await queryAll({
+      KeyConditionExpression: "PK = :p AND begins_with(SK, :s)",
+      ExpressionAttributeValues: { ":p": `TASK#${task.id}`, ":s": "SIGNUP#" },
+    });
+    const signedIds = signups
+      .filter((x) => ["active", "submitted"].includes(x.status))
+      .sort((a, b) => (a.signedUpAt ?? "").localeCompare(b.signedUpAt ?? ""))
+      .map((x) => x.userId);
+    const posted = await announceTask({ ...task, signedIds }, settings, { ping: false });
+    if (!posted) continue;
+    if (task.announceChannelId && task.announceMessageId)
+      await updateTaskAnnouncement(task, "moved", target);
+    moved++;
+  }
+  return moved;
 }
 
 // Oppdaterer påmeldt-listen i meldingen i #frivillig (best effort, kalles etter påmelding/slipp osv.)
@@ -6706,6 +6748,9 @@ const PERM = {
   HISTORY: 1n << 16n,
   MANAGE_ROLES: 1n << 28n,
   MANAGE_MESSAGES: 1n << 13n, // brukes til å vise admin-kommandoene (se register.mjs)
+  CREATE_PUBLIC_THREADS: 1n << 35n,
+  CREATE_PRIVATE_THREADS: 1n << 36n,
+  SEND_IN_THREADS: 1n << 38n,
 };
 const permBits = (...p) => p.reduce((a, b) => a | b, 0n).toString();
 
@@ -6735,6 +6780,13 @@ const SETUP_CHANNELS = [
     access: "volunteers",
     topic:
       "For frivillige: /oppgaver, /mine-oppgaver og /poeng. Ukesoppsummeringen kommer også her.",
+  },
+  {
+    keys: ["taskChannelId"],
+    name: "oppgaver",
+    access: "readonly",
+    topic:
+      "Alle oppgaver legges ut her. Trykk Meld meg på og Ferdig på oppgaven. Lurer du på noe? Spør i #frivillig.",
   },
   {
     keys: ["meetingChannelId"],
@@ -6770,6 +6822,9 @@ const SETUP_CHANNELS = [
   },
 ];
 
+// Kan ikke skrive: meldinger, tråder og meldinger i tråder
+const NO_TYPING = permBits(PERM.SEND, PERM.CREATE_PUBLIC_THREADS, PERM.CREATE_PRIVATE_THREADS, PERM.SEND_IN_THREADS);
+
 function setupOverwrites(access, ids) {
   const talk = permBits(PERM.VIEW, PERM.SEND, PERM.HISTORY);
   const list = new Map();
@@ -6783,8 +6838,11 @@ function setupOverwrites(access, ids) {
   add(ids.adminRoleId, 0, talk);
   add(ids.leaderRoleId, 0, talk);
   if (access === "volunteers") add(ids.volunteerRoleId, 0, talk);
-  if (access === "public")
-    add(ids.everyone, 0, permBits(PERM.VIEW, PERM.HISTORY), permBits(PERM.SEND));
+  // readonly: frivillige ser kanalen og kan trykke på knappene, men ikke skrive
+  if (access === "readonly" && ids.volunteerRoleId)
+    add(ids.volunteerRoleId, 0, permBits(PERM.VIEW, PERM.HISTORY), NO_TYPING);
+  if (access === "public" || (access === "readonly" && !ids.volunteerRoleId))
+    add(ids.everyone, 0, permBits(PERM.VIEW, PERM.HISTORY), access === "readonly" ? NO_TYPING : permBits(PERM.SEND));
   else add(ids.everyone, 0, "0", permBits(PERM.VIEW));
   return [...list.values()];
 }
@@ -7017,6 +7075,7 @@ async function runSetup(p) {
     // ---- Kanaler ----
     let newVolunteerChannel = false;
     let newPresenceChannel = false;
+    let newTaskChannel = false;
     for (const spec of SETUP_CHANNELS) {
       const [primary, ...extra] = spec.keys;
       const stored = chanById.get(settings[primary]);
@@ -7047,6 +7106,7 @@ async function runSetup(p) {
           how = "laget nå";
           if (primary === "volunteerChannelId") newVolunteerChannel = true;
           if (primary === "presenceChannelId") newPresenceChannel = true;
+          if (primary === "taskChannelId") newTaskChannel = true;
         } catch (err) {
           channelLines.push(`• #${spec.name}: ❌ ${setupError(err, "Manage Channels")}`);
           continue;
@@ -7121,6 +7181,16 @@ async function runSetup(p) {
       steps.push(
         `Knappen ble ikke lagt ut på nytt i <#${updates.volunteerChannelId}>. Kjør \`/oppsett knapp:True\` hvis den mangler.`,
       );
+    }
+
+    // ---- Åpne oppgaver flyttes til den nye oppgavekanalen ----
+    if (newTaskChannel) {
+      const moved = await relocateOpenTasks(await loadSettings()).catch((e) => {
+        warnings.push(`Fikk ikke flyttet åpne oppgaver til oppgavekanalen: ${e.message}`);
+        return 0;
+      });
+      if (moved)
+        steps.push(`${moved} åpne oppgave${moved === 1 ? "" : "r"} ble lagt ut i <#${updates.taskChannelId}>. De gamle meldingene viser «Flyttet».`);
     }
 
     // ---- Sjekk inn/ut-knappen ----
@@ -7437,7 +7507,7 @@ function helpPayload(i, settings) {
     );
   lines.push(
     "📋 **Oppgaver**",
-    `• Se ledige oppgaver${s.hubChannelId ? ` i <#${s.hubChannelId}>` : ""} eller med \`/oppgaver\``,
+    `• Se ledige oppgaver${taskChannelOf(s) ? ` i <#${taskChannelOf(s)}>` : ""} eller med \`/oppgaver\``,
     "• Trykk «Meld meg på». Flere kan melde seg på samme oppgave",
     "• Ferdig? Trykk «✅ Ferdig» eller bruk `/ferdig`",
     "• Den som ferdigmelder først, får poengene. Gjorde dere den sammen? Velg hvem som var med, så deles poengene",
@@ -8382,6 +8452,7 @@ const webApi = {
   webCreateTemplate,
   webEditMeetingTemplate,
   fmtDeadline,
+  taskChannelOf,
   presentNow,
   listTemplates,
   listMeetingTemplates,
@@ -8476,5 +8547,8 @@ export const _test = {
   scrub,
   parseDeadline,
   fmtDeadline,
+  setupOverwrites,
+  taskChannelOf,
+  relocateOpenTasks,
   DEFAULT_SETTINGS,
 };

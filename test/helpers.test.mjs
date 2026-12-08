@@ -137,3 +137,22 @@ test("parseDeadline: dato, klokkeslett og norsk format", () => {
   assert.equal(h.fmtDeadline({ deadline: "2099-12-20", deadlineTime: "18:00" }), "20.12.2099 kl. 18:00");
   assert.equal(h.fmtDeadline({ deadline: "2099-12-20" }), "20.12.2099");
 });
+
+test("oppgavekanal: frivillige kan se, men ikke skrive", () => {
+  const ids = { everyone: "E", bot: "B", adminRoleId: "A", leaderRoleId: "L", volunteerRoleId: "V" };
+  const ow = Object.fromEntries(h.setupOverwrites("readonly", ids).map((o) => [o.id, o]));
+  const has = (bits, n) => (BigInt(bits) & (1n << BigInt(n))) !== 0n;
+  assert.ok(has(ow.V.allow, 10) && has(ow.V.allow, 16)); // se kanal, lese historikk
+  assert.ok(has(ow.V.deny, 11) && has(ow.V.deny, 35) && has(ow.V.deny, 38)); // ikke skrive, ikke tråder
+  assert.ok(has(ow.E.deny, 10)); // andre ser den ikke
+  assert.ok(has(ow.L.allow, 11) && has(ow.A.allow, 11) && has(ow.B.allow, 11)); // ledere, admin og boten kan skrive
+  // Uten Frivillig-rolle: alle kan lese, ingen kan skrive
+  const open = Object.fromEntries(h.setupOverwrites("readonly", { ...ids, volunteerRoleId: undefined }).map((o) => [o.id, o]));
+  assert.ok(has(open.E.allow, 10) && has(open.E.deny, 11));
+});
+
+test("oppgavekanal brukes før kanalen for frivillige", () => {
+  assert.equal(h.taskChannelOf({ taskChannelId: "T", hubChannelId: "H" }), "T");
+  assert.equal(h.taskChannelOf({ hubChannelId: "H" }), "H");
+  assert.equal(h.taskChannelOf({}), null);
+});
