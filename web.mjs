@@ -395,6 +395,13 @@ legend{font-weight:600;padding:0 6px}
 .login .card{padding:28px}
 .btn-discord{display:inline-block;background:#5865f2;color:#fff;text-decoration:none;padding:11px 20px;border-radius:8px;font-weight:600}
 code{background:#eef0f4;padding:1px 5px;border-radius:4px;font-size:13px}
+form:has(select[name=intervall] option[value=weekly]:checked) .md,
+form:has(select[name=intervall] option[value=biweekly]:checked) .md,
+form:has(select[name=intervall] option[value=monthly]:checked) .wd,
+form:has(select[name=intervall] option[value=quarterly]:checked) .wd{display:none}
+form:has(select[name=fristdager] option[value=""]:checked) .duetime{display:none}
+.pair{display:flex;gap:8px}
+.pair>*{flex:1}
 `;
 
 function layout({ title, ctx, active }, body) {
@@ -720,7 +727,7 @@ function taskFormFields(api, t = {}) {
     <label>Tittel<input type="text" name="tittel" maxlength="80" required value="${esc(t.title ?? "")}"></label>
     <label>Størrelse<select name="størrelse">${sizeOptions(api.SIZES, t.size ?? "small")}</select></label>
     <label>Poeng <span class="hint">(tom = standard for størrelsen)</span><input type="number" name="poeng" min="0" max="10000" value="${esc(t.points ?? "")}"></label>
-    <label>Frist<input type="date" name="frist" value="${esc(t.deadline ?? "")}"></label>
+    <label>Frist <span class="hint">(tom = ingen. Uten klokkeslett gjelder den ut dagen)</span><span class="pair"><input type="date" name="frist" value="${esc(t.deadline ?? "")}"><input type="time" name="fristkl" value="${esc(t.deadlineTime ?? "")}" aria-label="Klokkeslett for frist"></span></label>
   </div>
   <label>Beskrivelse<textarea name="beskrivelse" maxlength="300">${esc(t.description ?? "")}</textarea></label>
   <div class="row">
@@ -729,16 +736,41 @@ function taskFormFields(api, t = {}) {
   </div>`;
 }
 
+const WEEKDAY_NAMES = ["mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag"];
+
+// Ukedag (for ukentlig/annenhver uke) og dag i måneden (for månedlig/kvartalsvis).
+// Begge sendes, og serveren bruker den som passer. CSS skjuler den som ikke gjelder.
+function dayPickers(interval, anchorDay) {
+  const weekly = interval === "weekly" || interval === "biweekly";
+  const wd = weekly ? anchorDay : null;
+  const md = !weekly ? anchorDay : null;
+  return `<label class="wd">Ukedag<select name="ukedag">${WEEKDAY_NAMES.map((n, k) => opt(k + 1, n[0].toUpperCase() + n.slice(1), wd ?? 1)).join("")}</select></label>
+    <label class="md">Dag i måneden<select name="maanedsdag">${Array.from({ length: 28 }, (_, k) => opt(k + 1, `den ${k + 1}.`, md ?? 1)).join("")}</select>
+      <span class="hint">Maks 28, så det finnes i alle måneder</span></label>`;
+}
+const pickedDay = (form) =>
+  ["weekly", "biweekly"].includes(form.get("intervall")) ? intOrNull(form.get("ukedag")) : intOrNull(form.get("maanedsdag"));
+
+// Frist på gjentakende oppgaver: ingen, samme dag, 1–14 dager etter, pluss valgfritt klokkeslett
+function dueFields(t = {}) {
+  const cur = t.dueDays == null ? "" : String(t.dueDays);
+  const choices = [["", "Ingen frist"], ["0", "Samme dag"], ...Array.from({ length: 14 }, (_, k) => [String(k + 1), `${k + 1} dag${k ? "er" : ""} etter`])];
+  if (cur && !choices.some(([v]) => v === cur)) choices.push([cur, `${cur} dager etter`]);
+  return `<label>Frist<select name="fristdager">${choices.map(([v, l]) => opt(v, l, cur)).join("")}</select>
+      <span class="hint">Regnet fra dagen oppgaven legges ut</span></label>
+    <label class="duetime">Klokkeslett for frist <span class="hint">(tom = ut dagen)</span><input type="time" name="fristkl" value="${esc(t.dueTime ?? "")}"></label>`;
+}
+
 const opt = (v, label, cur) => `<option value="${esc(v)}"${String(v) === String(cur) ? " selected" : ""}>${esc(label)}</option>`;
 
 // Felt for gjentakende oppgaver (brukes av «Ny mal» og redigering)
 function templateFields(api, t = {}) {
-  return `${taskFormFields(api, t).replace(/<label>Frist[\s\S]*?<\/label>/, "")}
+  return `${taskFormFields(api, t).replace(/<label>Frist[\s\S]*?<\/span><\/label>/, "")}
   <div class="row">
-    <label>Hvor ofte<select name="intervall">${opt("weekly", "Ukentlig", t.interval)}${opt("monthly", "Månedlig", t.interval)}${opt("quarterly", "Kvartalsvis", t.interval)}</select></label>
-    <label>Dag <span class="hint">(ukentlig: 1 = mandag … 7 = søndag. Ellers dag i måneden 1–28)</span><input type="number" name="dag" min="1" max="28" required value="${esc(t.anchorDay ?? "")}"></label>
-    <label>Frist (dager etter) <span class="hint">(tom = ingen frist)</span><input type="number" name="fristdager" min="1" max="365" value="${esc(t.dueDays ?? "")}"></label>
-  </div>`;
+    <label>Hvor ofte<select name="intervall">${opt("weekly", "Hver uke", t.interval)}${opt("monthly", "Hver måned", t.interval)}${opt("quarterly", "Hvert kvartal (første måned)", t.interval)}</select></label>
+    ${dayPickers(t.interval ?? "weekly", t.anchorDay)}
+  </div>
+  <div class="row">${dueFields(t)}</div>`;
 }
 
 // Felt for møtemaler (brukes av «Ny møtemal» og redigering)
@@ -750,7 +782,7 @@ function meetingTemplateFields(ctx, meta, t = {}) {
   return `<div class="row"><label>Tittel<input type="text" name="tittel" maxlength="80" required value="${esc(t.title ?? "")}"></label>
       <label>Klokkeslett<input type="time" name="klokkeslett" required value="${esc(t.time ?? "")}"></label>
       <label>Hvor ofte<select name="intervall">${opt("weekly", "Hver uke", t.interval)}${opt("biweekly", "Annenhver uke", t.interval)}${opt("monthly", "Hver måned", t.interval)}</select></label>
-      <label>Dag <span class="hint">(ukedag 1–7, 1 = mandag. Månedlig: dag 1–28)</span><input type="number" name="dag" min="1" max="28" required value="${esc(t.anchorDay ?? "")}"></label></div>
+      ${dayPickers(t.interval ?? "weekly", t.anchorDay)}</div>
     <div class="row"><label>Plasser <span class="hint">(tom = ubegrenset)</span><input type="number" name="plasser" min="1" max="200" value="${esc(t.slots ?? "")}"></label>
       <label>Legg ut dager før<input type="number" name="dagerfor" min="0" max="14" value="${esc(t.leadDays ?? ctx.settings.meetingLeadDays ?? 0)}"></label></div>
     ${channelField}
@@ -760,12 +792,13 @@ function meetingTemplateFields(ctx, meta, t = {}) {
 async function pageTasks(ctx) {
   const { api } = ctx;
   const [tasks, templates, meta] = await Promise.all([api.webOpenTasks(), api.listTemplates(), api.guildMeta().catch(() => null)]);
-  tasks.sort((a, b) => (a.deadline ?? "9").localeCompare(b.deadline ?? "9") || (a.createdAt ?? "").localeCompare(b.createdAt ?? ""));
+  const dueKey = (t) => (t.deadline ? `${t.deadline} ${t.deadlineTime ?? "23:59"}` : "9");
+  tasks.sort((a, b) => dueKey(a).localeCompare(dueKey(b)) || (a.createdAt ?? "").localeCompare(b.createdAt ?? ""));
   const names = await namesFor(ctx, tasks.flatMap((t) => [...t.signed, t.claimedBy]));
   const rows = tasks
     .map(
       (t) => `<tr><td><b>${esc(t.title)}</b>${t.description ? `<div class="small muted">${esc(t.description)}</div>` : ""}<div>${taskFlags(t)}</div></td>
-      <td>${esc(api.SIZES[t.size] ?? t.size)}</td><td>${esc(t.points)}</td><td>${t.deadline ? esc(api.fmtDate(t.deadline)) : "–"}</td>
+      <td>${esc(api.SIZES[t.size] ?? t.size)}</td><td>${esc(t.points)}</td><td>${t.deadline ? esc(api.fmtDeadline(t)) : "–"}</td>
       <td class="small">${t.signed.length ? t.signed.map((u) => nameOf(names, u)).join(", ") : '<span class="muted">ingen</span>'}</td>
       <td><a href="/admin/oppgaver/${esc(t.id)}">Rediger</a></td></tr>`,
     )
@@ -773,7 +806,7 @@ async function pageTasks(ctx) {
   const tplRows = templates
     .map(
       (t) => `<tr><td><b>${esc(t.title)}</b>${t.description ? `<div class="small muted">${esc(t.description)}</div>` : ""}<div>${taskFlags(t)}</div></td><td>${esc(api.INTERVALS[t.interval] ?? t.interval)}, ${esc(api.describeSchedule(t))}</td>
-      <td>${esc(api.SIZES[t.size] ?? t.size)} · ${esc(t.points)} p${t.dueDays ? ` · frist +${esc(t.dueDays)} d` : ""}</td>
+      <td>${esc(api.SIZES[t.size] ?? t.size)} · ${esc(t.points)} p${t.dueDays != null ? ` · frist ${t.dueDays === 0 ? "samme dag" : `${esc(t.dueDays)} d etter`}${t.dueTime ? ` kl. ${esc(t.dueTime)}` : ""}` : ""}</td>
       <td><a href="/admin/maler/${esc(t.id)}">Rediger</a> <form class="inline" method="post" action="/admin/do/tpl-delete">${hidden(ctx, "/admin/oppgaver")}<input type="hidden" name="id" value="${esc(t.id)}">
         <label class="check small"><input type="checkbox" name="confirm" value="1" required> sikker</label><button class="danger">Slett</button></form></td></tr>`,
     )
@@ -835,7 +868,9 @@ function taskOptions(form, { forEdit = false } = {}) {
     add("poeng", n);
   }
   const frist = (form.get("frist") ?? "").trim();
-  if (frist) add("frist", frist);
+  const fristkl = (form.get("fristkl") ?? "").trim();
+  if (!frist && fristkl) return { err: "Velg en dato for fristen (eller fjern klokkeslettet)." };
+  if (frist) add("frist", fristkl ? `${frist} ${fristkl}` : frist);
   else if (forEdit) add("frist", "ingen");
   add("kan_være_unødvendig", yes(form, "kan_være_unødvendig"));
   add("bilde_påkrevd", yes(form, "bilde_påkrevd"));
@@ -864,7 +899,10 @@ async function actTaskEdit(ctx, form) {
   if (!task) return { err: "Oppgaven er ikke åpen lenger." };
   const opts = t.opts.filter((o) => {
     if (o.name === "beskrivelse") return o.value !== (task.description ?? "");
-    if (o.name === "frist") return o.value === "ingen" ? Boolean(task.deadline) : o.value !== task.deadline;
+    if (o.name === "frist")
+      return o.value === "ingen"
+        ? Boolean(task.deadline)
+        : o.value !== (task.deadlineTime ? `${task.deadline} ${task.deadlineTime}` : task.deadline);
     if (o.name === "kan_være_unødvendig") return o.value !== (task.canSkip === true);
     if (o.name === "bilde_påkrevd") return o.value !== (task.photoRequired === true);
     return true;
@@ -877,19 +915,23 @@ async function actTaskDelete(ctx, form) {
   return { ...fromResult(await cmd(ctx, "oppgave-slett", [{ name: "oppgave", value: form.get("id") }])), back: "/admin/oppgaver" };
 }
 
+// Felles for ny og redigert gjentakende oppgave
+const templateForm = (form) => ({
+  title: form.get("tittel"),
+  description: form.get("beskrivelse"),
+  size: form.get("størrelse"),
+  points: (form.get("poeng") ?? "").trim(),
+  interval: form.get("intervall"),
+  anchorDay: pickedDay(form),
+  dueDays: (form.get("fristdager") ?? "").trim(),
+  dueTime: (form.get("fristkl") ?? "").trim(),
+  canSkip: yes(form, "kan_være_unødvendig"),
+  photoRequired: yes(form, "bilde_påkrevd"),
+});
+
 async function actTplNew(ctx, form) {
-  const t = taskOptions(form);
-  if (t.err) return t;
-  const intervall = form.get("intervall");
-  if (!["weekly", "monthly", "quarterly"].includes(intervall)) return { err: "Velg hvor ofte." };
-  const dag = intOrNull(form.get("dag"));
-  if (dag == null || dag < 1 || dag > (intervall === "weekly" ? 7 : 28))
-    return { err: intervall === "weekly" ? "Dag må være 1–7 (1 = mandag)." : "Dag må være 1–28." };
-  const opts = t.opts.filter((o) => o.name !== "frist");
-  opts.push({ name: "intervall", value: intervall }, { name: "dag", value: dag });
-  const fd = intOrNull(form.get("fristdager"));
-  if (fd != null) opts.push({ name: "fristdager", value: fd });
-  return fromResult(await cmd(ctx, "mal-ny", opts));
+  const r = await ctx.api.webCreateTemplate(ctx.user, templateForm(form));
+  return r.err ? r : { ok: r.ok };
 }
 
 async function actTplDelete(ctx, form) {
@@ -969,7 +1011,7 @@ async function actMtplNew(ctx, form) {
   if (!tittel) return { err: "Tittel må fylles ut." };
   const intervall = form.get("intervall");
   if (!["weekly", "biweekly", "monthly"].includes(intervall)) return { err: "Velg hvor ofte." };
-  const dag = intOrNull(form.get("dag"));
+  const dag = pickedDay(form);
   if (dag == null || dag < 1 || dag > (intervall === "monthly" ? 28 : 7))
     return { err: intervall === "monthly" ? "Dag må være 1–28." : "Dag må være 1–7 (1 = mandag)." };
   const opts = [
@@ -1043,17 +1085,7 @@ async function pageMeetingTemplateEdit(ctx, id) {
 async function actTplEdit(ctx, form) {
   const id = form.get("id");
   if (!/^[0-9a-f]{4,16}$/.test(id ?? "")) return { err: "Ugyldig mal." };
-  const r = await ctx.api.webEditTemplate(ctx.user, id, {
-    title: form.get("tittel"),
-    description: form.get("beskrivelse"),
-    size: form.get("størrelse"),
-    points: (form.get("poeng") ?? "").trim(),
-    interval: form.get("intervall"),
-    anchorDay: intOrNull(form.get("dag")),
-    dueDays: (form.get("fristdager") ?? "").trim(),
-    canSkip: yes(form, "kan_være_unødvendig"),
-    photoRequired: yes(form, "bilde_påkrevd"),
-  });
+  const r = await ctx.api.webEditTemplate(ctx.user, id, templateForm(form));
   return r.err ? r : { ok: r.ok };
 }
 
@@ -1064,7 +1096,7 @@ async function actMtplEdit(ctx, form) {
     title: form.get("tittel"),
     time: form.get("klokkeslett"),
     interval: form.get("intervall"),
-    anchorDay: intOrNull(form.get("dag")),
+    anchorDay: pickedDay(form),
     slots: (form.get("plasser") ?? "").trim(),
     leadDays: intOrNull(form.get("dagerfor")) ?? 0,
     required: yes(form, "påkrevd"),
@@ -1204,11 +1236,11 @@ async function pageApprovals(ctx) {
     .map(
       (s) => `<div class="card"><h2>💡 ${esc(s.title)}</h2><p>${esc(s.description)}</p>
       <p class="small">Fra <b>${nameOf(names, s.userId)}</b> · ${esc(fmtDateTime(s.createdAt))}
-      ${s.suggestedPoints ? ` · foreslår ${esc(s.suggestedPoints)} poeng` : ""}${s.suggestedSize ? ` · ${esc(api.SIZES[s.suggestedSize])}` : ""}</p>
+      ${s.suggestedPoints ? ` · foreslår ${esc(s.suggestedPoints)} poeng` : ""}${s.suggestedDeadline ? ` · frist ${esc(api.fmtDeadline({ deadline: s.suggestedDeadline, deadlineTime: s.suggestedDeadlineTime }))}` : ""}${s.suggestedSize ? ` · ${esc(api.SIZES[s.suggestedSize])}` : ""}</p>
       <form method="post" action="/admin/do/sg-approve">${hidden(ctx, back)}<input type="hidden" name="id" value="${esc(s.id)}">
         <div class="row"><label>Størrelse<select name="size">${Object.entries(sizeName).map(([v, l]) => `<option value="${l}"${v === (s.suggestedSize ?? "small") ? " selected" : ""}>${esc(api.SIZES[v])}</option>`).join("")}</select></label>
           <label>Poeng <span class="hint">(tom = standard)</span><input type="number" name="points" min="0" max="99999" value="${esc(s.suggestedPoints ?? "")}"></label>
-          <label>Frist<input type="date" name="deadline" value="${esc(s.suggestedDeadline ?? "")}"></label></div>
+          <label>Frist<span class="pair"><input type="date" name="deadline" value="${esc(s.suggestedDeadline ?? "")}"><input type="time" name="deadlinekl" value="${esc(s.suggestedDeadlineTime ?? "")}" aria-label="Klokkeslett for frist"></span></label></div>
         <div class="row"><label class="check"><input type="checkbox" name="photo" value="1"${s.photoRequired ? " checked" : ""}> Krever bilde</label>
           <label class="check"><input type="checkbox" name="skip" value="1"${s.canSkip ? " checked" : ""}> Kan være unødvendig</label></div>
         <button>✅ Godkjenn og publiser</button></form>
@@ -1285,7 +1317,7 @@ async function actSgApprove(ctx, form) {
         ["points", (form.get("points") ?? "").trim()],
         ["photo", yes(form, "photo") ? "ja" : "nei"],
         ["skip", yes(form, "skip") ? "ja" : "nei"],
-        ["deadline", (form.get("deadline") ?? "").trim()],
+        ["deadline", [form.get("deadline"), form.get("deadlinekl")].map((x) => (x ?? "").trim()).filter(Boolean).join(" ")],
       ]),
     },
     ref,

@@ -352,6 +352,38 @@ const fmtDate = (s) => {
   return `${d}.${m}.${y}`;
 };
 const discordTime = (iso) => `<t:${Math.floor(Date.parse(iso) / 1000)}:d>`;
+// Frist med valgfritt klokkeslett: «12.12.2026» eller «12.12.2026 kl. 18:00»
+const fmtDeadline = (t) =>
+  t?.deadline ? `${fmtDate(t.deadline)}${t.deadlineTime ? ` kl. ${t.deadlineTime}` : ""}` : "";
+// Sorteringsnøkkel i GSI1: uten klokkeslett gjelder fristen ut dagen
+const deadlineSortKey = (date, time) => `${date}T${time ? `${time}:00` : "23:59:59"}`;
+
+// Tolker en frist: «2026-12-20», «2026-12-20 18:00», «20.12.2026» eller «20.12.2026 18:00».
+// Gir { date, time } (time kan være null) eller { error }.
+function parseDeadline(raw, { allowPast = false } = {}) {
+  const text = String(raw ?? "").trim();
+  const m =
+    /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2})[:.](\d{2}))?$/.exec(text) ??
+    (() => {
+      const n = /^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s+(?:kl\.?\s*)?(\d{1,2})[:.](\d{2}))?$/i.exec(text);
+      return n ? [n[0], n[3], n[2].padStart(2, "0"), n[1].padStart(2, "0"), n[4], n[5]] : null;
+    })();
+  const usage = "Skriv fristen som ÅÅÅÅ-MM-DD, eventuelt med klokkeslett: 2026-12-20 18:00.";
+  if (!m) return { error: usage };
+  const date = `${m[1]}-${m[2]}-${m[3]}`;
+  const d = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== date) return { error: usage };
+  let time = null;
+  if (m[4] != null) {
+    const hh = Number(m[4]);
+    const mm = Number(m[5]);
+    if (hh > 23 || mm > 59) return { error: "Klokkeslettet må være mellom 00:00 og 23:59." };
+    time = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  }
+  if (!allowPast && Date.parse(osloLocalToIso(date, time ?? "23:59")) < Date.now())
+    return { error: "Fristen kan ikke være i fortiden." };
+  return { date, time };
+}
 const chunk = (arr, n) =>
   Array.from({ length: Math.ceil(arr.length / n) }, (_, k) =>
     arr.slice(k * n, k * n + n),
@@ -847,7 +879,7 @@ function taskLine(t, myStatus) {
     `${t.points} poeng`,
     t.claimedBy ? "📤 ferdigmeldt, venter på godkjenning" : `${n} påmeldt`,
   ];
-  if (t.deadline) parts.push(`frist ${fmtDate(t.deadline)}`);
+  if (t.deadline) parts.push(`frist ${fmtDeadline(t)}`);
   if (t.photoRequired) parts.push("📸 krever bilde");
   let line = parts.join(" · ");
   if (t.description) line += `\n> ${t.description.slice(0, 80)}`;
@@ -942,7 +974,7 @@ async function renderMine(userId, notice = "") {
   const lines = shown.map((s) => {
     const t = byId.get(s.taskId);
     const when =
-      (t.deadline ? ` · frist ${fmtDate(t.deadline)}` : "") +
+      (t.deadline ? ` · frist ${fmtDeadline(t)}` : "") +
       (t.photoRequired ? " · 📸 krever bilde" : "");
     const taken =
       s.status === "active" && t.claimedBy && t.claimedBy !== userId
@@ -1042,7 +1074,7 @@ async function signUp(taskId, userId) {
       },
     ]);
     if (r.ok) {
-      const dl = task.deadline ? ` Fristen er ${fmtDate(task.deadline)}.` : "";
+      const dl = task.deadline ? ` Fristen er ${fmtDeadline(task)}.` : "";
       const others = task.filledSlots ?? 0;
       const race = others
         ? ` ${others} ${others === 1 ? "annen" : "andre"} er også påmeldt, og den som først ferdigmelder, får poengene.`
@@ -1170,7 +1202,7 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
   if (task.description) lines.push(task.description.slice(0, 1000), "");
   lines.push(
     `${SIZES[task.size] ?? task.size} · ${task.points} poeng` +
-      (task.deadline ? ` · frist ${fmtDate(task.deadline)}` : "") +
+      (task.deadline ? ` · frist ${fmtDeadline(task)}` : "") +
       (task.photoRequired ? " · 📸 krever bilde (bruk `/ferdig` med bilde)" : ""),
   );
   if (state === "open") {
@@ -2269,14 +2301,10 @@ async function cmdPoeng(i, opts, userId) {
 async function cmdOppgaveNy(i, opts, userId) {
   if (!canManage(i)) return ephemeral(NO_ACCESS);
   const size = opts["størrelse"];
+  let due = null;
   if (opts.frist) {
-    if (
-      !/^\d{4}-\d{2}-\d{2}$/.test(opts.frist) ||
-      Number.isNaN(Date.parse(opts.frist))
-    )
-      return ephemeral("Bruk datoformatet ÅÅÅÅ-MM-DD, f.eks. 2026-11-20.");
-    if (opts.frist < todayOslo())
-      return ephemeral("Fristen kan ikke være i fortiden.");
+    due = parseDeadline(opts.frist);
+    if (due.error) return ephemeral(due.error);
   }
   const settings = await loadSettings();
   const points = opts.poeng ?? settings[SIZE_SETTING[size]];
@@ -2285,7 +2313,8 @@ async function cmdOppgaveNy(i, opts, userId) {
     description: opts.beskrivelse,
     size,
     points,
-    deadline: opts.frist,
+    deadline: due?.date,
+    deadlineTime: due?.time,
     createdBy: userId,
     canSkip: opts[KEY_SKIP] === true,
     photoRequired: opts[KEY_PHOTO] === true,
@@ -2308,7 +2337,7 @@ async function cmdOppgaveNy(i, opts, userId) {
       `📋 **Ny oppgave:** ${opts.tittel}\n` +
       (opts.beskrivelse ? `> ${opts.beskrivelse.slice(0, 200)}\n` : "") +
       `${SIZES[size]} · ${points} poeng` +
-      (opts.frist ? ` · frist ${fmtDate(opts.frist)}` : "") +
+      (task.deadline ? ` · frist ${fmtDeadline(task)}` : "") +
       (task.photoRequired ? " · 📸 krever bilde" : "") +
       `\nMeld deg på med \`/oppgaver\`! Den som først ferdigmelder, får poengene.`,
   });
@@ -3017,6 +3046,7 @@ function buildTaskItem({
   size,
   points,
   deadline,
+  deadlineTime,
   createdBy,
   templateId,
   canSkip,
@@ -3035,6 +3065,7 @@ function buildTaskItem({
     filledSlots: 0, // antall påmeldte
     doneCount: 0,
     deadline,
+    ...(deadline && deadlineTime ? { deadlineTime } : {}),
     templateId,
     ...(canSkip ? { canSkip: true } : {}), // kan meldes «Ikke nødvendig»
     ...(photoRequired ? { photoRequired: true } : {}), // ferdigmelding må ha bilde
@@ -3042,7 +3073,7 @@ function buildTaskItem({
     createdBy,
     createdAt,
     GSI1PK: "TASKSTATUS#open",
-    GSI1SK: deadline ? `${deadline}T23:59:59` : createdAt,
+    GSI1SK: deadline ? deadlineSortKey(deadline, deadlineTime) : createdAt,
   };
 }
 
@@ -3088,7 +3119,8 @@ async function spawnFromTemplate(tpl, today) {
     description: tpl.description,
     size: tpl.size,
     points: tpl.points,
-    deadline: tpl.dueDays ? addDays(anchorDate, tpl.dueDays) : undefined,
+    deadline: tpl.dueDays != null ? addDays(anchorDate, tpl.dueDays) : undefined,
+    deadlineTime: tpl.dueDays != null ? tpl.dueTime : undefined,
     createdBy: "system",
     templateId: tpl.id,
     canSkip: tpl.canSkip === true,
@@ -3278,7 +3310,7 @@ async function runWeekly() {
     if (remaining.length) {
       const lines = remaining.slice(0, 10).map((t) => {
         const n = t.filledSlots ?? 0;
-        return `• **${t.title}** – ${n ? `${n} påmeldt` : "ingen påmeldt ennå"}${t.deadline ? ` (frist ${fmtDate(t.deadline)})` : ""}`;
+        return `• **${t.title}** – ${n ? `${n} påmeldt` : "ingen påmeldt ennå"}${t.deadline ? ` (frist ${fmtDeadline(t)})` : ""}`;
       });
       if (remaining.length > 10) lines.push(`…og ${remaining.length - 10} til`);
       parts.push(
@@ -3921,7 +3953,12 @@ function suggestionFields(sug) {
   const f = [];
   if (sug.suggestedSize) f.push({ name: "Størrelse", value: SIZES[sug.suggestedSize], inline: true });
   if (sug.suggestedPoints) f.push({ name: "Foreslåtte poeng", value: String(sug.suggestedPoints), inline: true });
-  if (sug.suggestedDeadline) f.push({ name: "Frist", value: fmtDate(sug.suggestedDeadline), inline: true });
+  if (sug.suggestedDeadline)
+    f.push({
+      name: "Frist",
+      value: fmtDeadline({ deadline: sug.suggestedDeadline, deadlineTime: sug.suggestedDeadlineTime }),
+      inline: true,
+    });
   f.push({ name: "Bilde påkrevd", value: yesNo(sug.photoRequired), inline: true });
   f.push({ name: "Kan være unødvendig", value: yesNo(sug.canSkip), inline: true });
   return f;
@@ -3933,12 +3970,12 @@ async function cmdForesla(i, opts, userId) {
     return ephemeral(
       "Admin-kanalen er ikke satt opp ennå. Be en admin bruke `/innstillinger`.",
     );
-  const frist = opts.frist?.trim();
-  if (frist) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(frist) || Number.isNaN(Date.parse(frist)))
-      return ephemeral("Skriv fristen som ÅÅÅÅ-MM-DD, f.eks. 2026-12-20. Eller la den stå tom.");
-    if (frist < todayOslo()) return ephemeral("Fristen kan ikke være i fortiden.");
+  let due = null;
+  if (opts.frist?.trim()) {
+    due = parseDeadline(opts.frist);
+    if (due.error) return ephemeral(`${due.error} Eller la den stå tom.`);
   }
+  const frist = due?.date;
   const id = randomBytes(4).toString("hex");
   await db.send(
     new PutCommand({
@@ -3952,6 +3989,7 @@ async function cmdForesla(i, opts, userId) {
         suggestedPoints: opts.poeng,
         suggestedSize: opts["størrelse"],
         suggestedDeadline: frist || undefined,
+        suggestedDeadlineTime: due?.time ?? undefined,
         photoRequired: opts[KEY_PHOTO] === true,
         canSkip: opts[KEY_SKIP] === true,
         userId,
@@ -3965,6 +4003,7 @@ async function cmdForesla(i, opts, userId) {
     suggestedPoints: opts.poeng,
     suggestedSize: opts["størrelse"],
     suggestedDeadline: frist || undefined,
+    suggestedDeadlineTime: due?.time ?? undefined,
     photoRequired: opts[KEY_PHOTO] === true,
     canSkip: opts[KEY_SKIP] === true,
   };
@@ -4034,9 +4073,11 @@ async function suggestionOpenModal(action, sugId) {
             max_length: 3,
             value: yesNo(sug?.canSkip),
           }),
-          textInputRow("deadline", "Frist (ÅÅÅÅ-MM-DD, tom = ingen)", {
+          textInputRow("deadline", "Frist (ÅÅÅÅ-MM-DD TT:MM, tom = ingen)", {
             max_length: 10,
-            value: sug?.suggestedDeadline,
+            value: sug?.suggestedDeadline
+              ? `${sug.suggestedDeadline}${sug.suggestedDeadlineTime ? ` ${sug.suggestedDeadlineTime}` : ""}`
+              : undefined,
           }),
         ],
       },
@@ -4073,12 +4114,14 @@ async function suggestionApprove(i, sugId) {
   const canSkip = parseYesNo(modalValue(i, "skip"));
   if (photoRequired === null || canSkip === null)
     return ephemeral("Svar ja eller nei på «Bilde påkrevd» og «Ikke nødvendig». Trykk Godkjenn og prøv igjen.");
-  const deadline = modalValue(i, "deadline") || undefined;
-  if (deadline) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(deadline) || Number.isNaN(Date.parse(deadline)))
-      return ephemeral("Fristen må være ÅÅÅÅ-MM-DD (eller tom). Trykk Godkjenn og prøv igjen.");
-    if (deadline < todayOslo())
-      return ephemeral("Fristen har passert. Velg en ny frist (eller la den stå tom). Trykk Godkjenn og prøv igjen.");
+  const deadlineRaw = modalValue(i, "deadline");
+  let deadline;
+  let deadlineTime;
+  if (deadlineRaw) {
+    const due = parseDeadline(deadlineRaw);
+    if (due.error) return ephemeral(`${due.error} Trykk Godkjenn og prøv igjen.`);
+    deadline = due.date;
+    deadlineTime = due.time ?? undefined;
   }
 
   const sug = await getItem(suggestionKey(sugId));
@@ -4090,6 +4133,7 @@ async function suggestionApprove(i, sugId) {
     size,
     points,
     deadline,
+    deadlineTime,
     createdBy: reviewer,
     canSkip,
     photoRequired,
@@ -4133,7 +4177,7 @@ async function suggestionApprove(i, sugId) {
   const extras = [
     photoRequired && "krever bilde",
     canSkip && "kan være unødvendig",
-    deadline && `frist ${fmtDate(deadline)}`,
+    deadline && `frist ${fmtDeadline({ deadline, deadlineTime })}`,
   ].filter(Boolean);
   return updateMessage({
     content: `✅ Godkjent av <@${reviewer}> og publisert som oppgave (${SIZES[size]}, ${points} poeng${extras.length ? `, ${extras.join(", ")}` : ""})`,
@@ -5260,23 +5304,27 @@ async function cmdOppgaveRediger(i, opts, userId) {
     if (["ingen", "-", "fjern"].includes(raw)) {
       if (task.deadline) {
         names["#dl"] = "deadline";
-        removes.push("#dl");
+        names["#dlt"] = "deadlineTime";
+        removes.push("#dl", "#dlt");
         setField("GSI1SK", task.createdAt);
         labels.push("frist fjernet");
         notifyParts.push("fristen er fjernet");
       }
     } else {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(Date.parse(raw)))
-        return ephemeral(
-          "Bruk datoformatet ÅÅÅÅ-MM-DD (f.eks. 2026-11-20), eller skriv `ingen` for å fjerne fristen.",
-        );
-      if (raw < todayOslo())
-        return ephemeral("Fristen kan ikke være i fortiden.");
-      if (raw !== task.deadline) {
-        setField("deadline", raw);
-        setField("GSI1SK", `${raw}T23:59:59`);
-        labels.push(`frist → ${fmtDate(raw)}`);
-        notifyParts.push(`ny frist ${fmtDate(raw)}`);
+      const due = parseDeadline(raw);
+      if (due.error)
+        return ephemeral(`${due.error} Skriv \`ingen\` for å fjerne fristen.`);
+      if (due.date !== task.deadline || (due.time ?? null) !== (task.deadlineTime ?? null)) {
+        setField("deadline", due.date);
+        setField("GSI1SK", deadlineSortKey(due.date, due.time));
+        if (due.time) setField("deadlineTime", due.time);
+        else if (task.deadlineTime) {
+          names["#dlt"] = "deadlineTime";
+          removes.push("#dlt");
+        }
+        const shown = fmtDeadline({ deadline: due.date, deadlineTime: due.time });
+        labels.push(`frist → ${shown}`);
+        notifyParts.push(`ny frist ${shown}`);
       }
     }
   }
@@ -5799,7 +5847,7 @@ async function buildExport(type, { fraIso, toIso }) {
         t.filledSlots,
         t.completedBy ?? "",
         t.status,
-        t.deadline ?? "",
+        t.deadline ? `${t.deadline}${t.deadlineTime ? ` ${t.deadlineTime}` : ""}` : "",
         osloStamp(t.createdAt),
         t.templateId ?? "",
         t.createdBy ?? "",
@@ -8108,10 +8156,8 @@ async function webNames(ids) {
 
 const SIZES_KEYS = new Set(Object.keys(SIZES));
 
-async function webEditTemplate(user, id, f) {
-  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
-  const tpl = await getItem(templateKey(id));
-  if (!tpl) return { err: "Fant ikke malen." };
+// Sjekker feltene for en gjentakende oppgave (nettsiden). Gir { values } eller { err }.
+async function templateValues(f) {
   const title = String(f.title ?? "").trim();
   if (!title || title.length > 80) return { err: "Tittel må være 1–80 tegn." };
   const description = String(f.description ?? "").trim();
@@ -8121,30 +8167,104 @@ async function webEditTemplate(user, id, f) {
   const day = Number(f.anchorDay);
   const maxDay = f.interval === "weekly" ? 7 : 28;
   if (!Number.isInteger(day) || day < 1 || day > maxDay)
-    return { err: f.interval === "weekly" ? "Dag må være 1–7 (1 = mandag)." : "Dag må være 1–28." };
+    return { err: f.interval === "weekly" ? "Velg ukedag." : "Velg dag i måneden (1–28)." };
   const settings = await loadSettings();
   const points = f.points === "" || f.points == null ? settings[SIZE_SETTING[f.size]] : Number(f.points);
   if (!Number.isInteger(points) || points < 0 || points > 10000) return { err: "Poeng må være 0–10000." };
   const dueDays = f.dueDays === "" || f.dueDays == null ? null : Number(f.dueDays);
-  if (dueDays != null && (!Number.isInteger(dueDays) || dueDays < 1 || dueDays > 365))
-    return { err: "Frist (dager etter) må være 1–365, eller tom." };
+  if (dueDays != null && (!Number.isInteger(dueDays) || dueDays < 0 || dueDays > 60))
+    return { err: "Velg frist fra listen." };
+  let dueTime = null;
+  if (dueDays != null && f.dueTime) {
+    const m = /^([01]?\d|2[0-3])[:.]([0-5]\d)$/.exec(String(f.dueTime).trim());
+    if (!m) return { err: "Klokkeslett for frist må være TT:MM." };
+    dueTime = `${pad(Number(m[1]))}:${m[2]}`;
+  }
+  return {
+    values: {
+      title,
+      description: description || null,
+      size: f.size,
+      points,
+      interval: f.interval,
+      anchorDay: day,
+      dueDays,
+      dueTime,
+      canSkip: f.canSkip === true,
+      photoRequired: f.photoRequired === true,
+    },
+  };
+}
 
-  const names = { "#t": "title", "#d": "description", "#s": "size", "#p": "points", "#i": "interval", "#a": "anchorDay", "#k": "canSkip", "#ph": "photoRequired", "#dd": "dueDays" };
-  const values = { ":t": title, ":s": f.size, ":p": points, ":i": f.interval, ":a": day, ":k": f.canSkip === true, ":ph": f.photoRequired === true, ":ts": now(), ":by": user.id };
-  const sets = ["#t = :t", "#s = :s", "#p = :p", "#i = :i", "#a = :a", "#k = :k", "#ph = :ph", "updatedAt = :ts", "updatedBy = :by"];
+const describeDue = (v) =>
+  v.dueDays == null
+    ? "ingen frist"
+    : `frist ${v.dueDays === 0 ? "samme dag" : `${v.dueDays} dag${v.dueDays === 1 ? "" : "er"} etter`}${v.dueTime ? ` kl. ${v.dueTime}` : ""}`;
+
+async function webCreateTemplate(user, f) {
+  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
+  const r = await templateValues(f);
+  if (r.err) return r;
+  const v = r.values;
+  const id = randomBytes(4).toString("hex");
+  const tpl = {
+    ...templateKey(id),
+    entity: "TEMPLATE",
+    id,
+    title: v.title,
+    ...(v.description ? { description: v.description } : {}),
+    size: v.size,
+    points: v.points,
+    interval: v.interval,
+    anchorDay: v.anchorDay,
+    ...(v.dueDays != null ? { dueDays: v.dueDays } : {}),
+    ...(v.dueTime ? { dueTime: v.dueTime } : {}),
+    ...(v.canSkip ? { canSkip: true } : {}),
+    ...(v.photoRequired ? { photoRequired: true } : {}),
+    rotation: "none",
+    createdBy: user.id,
+    createdAt: now(),
+    GSI1PK: "TEMPLATES",
+    GSI1SK: id,
+  };
+  await db.send(new PutCommand({ TableName: TABLE, Item: tpl, ConditionExpression: "attribute_not_exists(PK)" }));
+  const spawned = await spawnFromTemplate(tpl, todayOslo());
+  return {
+    ok:
+      `✅ Mal **${v.title}** opprettet: ${INTERVALS[v.interval]}, ${describeSchedule(tpl)}, ${describeDue(v)}. ` +
+      (spawned ? "Oppgaven for denne perioden er allerede lagt ut." : "Første oppgave legges ut automatisk når perioden starter."),
+  };
+}
+
+async function webEditTemplate(user, id, f) {
+  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
+  const tpl = await getItem(templateKey(id));
+  if (!tpl) return { err: "Fant ikke malen." };
+  const r = await templateValues(f);
+  if (r.err) return r;
+  const v = r.values;
+  const names = {};
+  const values = { ":ts": now(), ":by": user.id };
+  const sets = ["updatedAt = :ts", "updatedBy = :by"];
   const removes = [];
-  if (description) { sets.push("#d = :d"); values[":d"] = description; } else removes.push("#d");
-  if (dueDays != null) { sets.push("#dd = :dd"); values[":dd"] = dueDays; } else removes.push("#dd");
+  Object.entries(v).forEach(([key, val], n) => {
+    names[`#f${n}`] = key;
+    if (val === null) removes.push(`#f${n}`);
+    else {
+      values[`:f${n}`] = val;
+      sets.push(`#f${n} = :f${n}`);
+    }
+  });
   // Ny plan: regn denne perioden som gjort hvis dagen har passert, så det ikke kommer en ekstra oppgave nå
   let note = "";
-  if (f.interval !== tpl.interval || day !== tpl.anchorDay) {
+  if (v.interval !== tpl.interval || v.anchorDay !== tpl.anchorDay) {
     const today = todayOslo();
-    const { key, anchorDate } = periodFor(f.interval, day, today);
-    if (f.interval !== tpl.interval && today >= anchorDate) {
+    const { key, anchorDate } = periodFor(v.interval, v.anchorDay, today);
+    if (v.interval !== tpl.interval && today >= anchorDate) {
       sets.push("lastPeriod = :lp");
       values[":lp"] = key;
     }
-    note = ` Neste oppgave legges ut ${describeSchedule({ interval: f.interval, anchorDay: day })}.`;
+    note = ` Neste oppgave legges ut ${describeSchedule(v)}.`;
   }
   await db.send(
     new UpdateCommand({
@@ -8156,7 +8276,7 @@ async function webEditTemplate(user, id, f) {
       ExpressionAttributeValues: values,
     }),
   );
-  return { ok: `✅ Malen **${title}** er oppdatert. Endringen gjelder fra neste gang oppgaven legges ut.${note}` };
+  return { ok: `✅ Malen **${v.title}** er oppdatert (${describeDue(v)}). Endringen gjelder fra neste gang oppgaven legges ut.${note}` };
 }
 
 async function webEditMeetingTemplate(user, id, f) {
@@ -8259,7 +8379,9 @@ const webApi = {
   webDeleteUser,
   webCheckOut,
   webEditTemplate,
+  webCreateTemplate,
   webEditMeetingTemplate,
+  fmtDeadline,
   presentNow,
   listTemplates,
   listMeetingTemplates,
@@ -8352,5 +8474,7 @@ export const _test = {
   levelFor,
   csvCell,
   scrub,
+  parseDeadline,
+  fmtDeadline,
   DEFAULT_SETTINGS,
 };

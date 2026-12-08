@@ -86,7 +86,7 @@ const commands = [
       {
         type: STRING,
         name: "frist",
-        description: "Forslag til frist (ÅÅÅÅ-MM-DD)",
+        description: "Frist: ÅÅÅÅ-MM-DD, evt. med klokkeslett (2026-12-20 18:00)",
         max_length: 10,
       },
     ],
@@ -186,7 +186,7 @@ const commands = [
       {
         type: STRING,
         name: "frist",
-        description: "Frist som ÅÅÅÅ-MM-DD (valgfri)",
+        description: "Frist: ÅÅÅÅ-MM-DD, evt. med klokkeslett (2026-12-20 18:00)",
       },
       {
         type: BOOLEAN,
@@ -243,7 +243,7 @@ const commands = [
       {
         type: STRING,
         name: "frist",
-        description: "Ny frist som ÅÅÅÅ-MM-DD, eller «ingen» for å fjerne",
+        description: "Frist: ÅÅÅÅ-MM-DD, evt. med klokkeslett (2026-12-20 18:00)",
       },
       {
         type: BOOLEAN,

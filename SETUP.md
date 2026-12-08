@@ -621,3 +621,20 @@ Mangler noe, viser siden hvilke variabler som mangler. Ingen nye IAM-rettigheter
 - **Ingen doble møter:** et møte som allerede er lagt ut for en dato, legges ikke ut på nytt. Øker du «legg ut dager før» så neste møte skal være ute allerede, legges det ut med en gang.
 - Bytter du til «annenhver uke» eller endrer ukedagen, starter annenhver-uke-rytmen på nytt fra neste gang den dagen kommer.
 - Redigering av maler finnes bare på nettsiden, ikke som slash-kommando.
+
+## Fase 29: frist med klokkeslett, og bedre valg av dag
+
+**Frist med klokkeslett**
+
+- Oppgaver kan ha frist med klokkeslett, f.eks. «20.12.2026 kl. 18:00». Uten klokkeslett gjelder fristen ut dagen, som før.
+- **Nettsiden:** datovelger og klokkeslett ved siden av hverandre (ny oppgave, rediger oppgave og godkjenning av forslag).
+- **Discord** (`/oppgave-ny`, `/oppgave-rediger`, `/foreslå`): skriv `2026-12-20 18:00`. Norsk format virker også: `20.12.2026 18:00`. Bare dato virker som før.
+- Fristen vises med klokkeslett overalt: `/oppgaver`, `/mine-oppgaver`, `#frivillig`, påmeldingssvaret, ukesoppsummeringen og eksporten.
+- Eksisterende oppgaver er uendret (de har frist ut dagen).
+
+**Gjentakende oppgaver og faste møter på nettsiden**
+
+- **Hvilken dag:** for «hver uke» og «annenhver uke» velger du ukedag fra en liste (mandag … søndag). For «hver måned» og «hvert kvartal» velger du «den 1.» til «den 28.». Bare listen som passer, vises.
+- **Frist på gjentakende oppgaver:** velg «Ingen frist», «Samme dag» eller «1–14 dager etter» (regnet fra dagen oppgaven legges ut), og eventuelt klokkeslett. Eksempel: hver fredag, frist samme dag kl. 21:00.
+- «Samme dag» og klokkeslett finnes bare på nettsiden. `/mal-ny` i Discord har fortsatt bare «fristdager» (1 eller mer).
+- Velgerne bruker ny CSS (`:has`) som virker i alle oppdaterte nettlesere. I veldig gamle nettlesere vises begge dag-listene, og boten bruker den som passer.

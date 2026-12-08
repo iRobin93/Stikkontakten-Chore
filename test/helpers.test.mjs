@@ -123,3 +123,17 @@ test("scrub anonymiserer en bruker uten å røre andre", () => {
   assert.equal(h.scrub("Vaske tastatur", u), "Vaske tastatur");
   assert.equal(h.scrub(42, u), 42);
 });
+
+test("parseDeadline: dato, klokkeslett og norsk format", () => {
+  assert.deepEqual(h.parseDeadline("2099-12-20"), { date: "2099-12-20", time: null });
+  assert.deepEqual(h.parseDeadline("2099-12-20 18:00"), { date: "2099-12-20", time: "18:00" });
+  assert.deepEqual(h.parseDeadline("2099-12-20T7:05"), { date: "2099-12-20", time: "07:05" });
+  assert.deepEqual(h.parseDeadline("20.12.2099"), { date: "2099-12-20", time: null });
+  assert.deepEqual(h.parseDeadline("5.1.2099 kl. 18.30"), { date: "2099-01-05", time: "18:30" });
+  assert.match(h.parseDeadline("2099-02-30").error, /ÅÅÅÅ-MM-DD/);
+  assert.match(h.parseDeadline("2099-12-20 24:00").error, /00:00 og 23:59/);
+  assert.match(h.parseDeadline("2020-01-01").error, /fortiden/);
+  assert.match(h.parseDeadline("i morgen").error, /ÅÅÅÅ-MM-DD/);
+  assert.equal(h.fmtDeadline({ deadline: "2099-12-20", deadlineTime: "18:00" }), "20.12.2099 kl. 18:00");
+  assert.equal(h.fmtDeadline({ deadline: "2099-12-20" }), "20.12.2099");
+});
