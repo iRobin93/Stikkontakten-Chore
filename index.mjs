@@ -8103,6 +8103,113 @@ async function webNames(ids) {
   return webNameCache;
 }
 
+// ---------- Redigere maler fra nettsiden ----------
+// Endringer gjelder neste gang malen legger ut en oppgave/et møte. Det som allerede er lagt ut, røres ikke.
+
+const SIZES_KEYS = new Set(Object.keys(SIZES));
+
+async function webEditTemplate(user, id, f) {
+  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
+  const tpl = await getItem(templateKey(id));
+  if (!tpl) return { err: "Fant ikke malen." };
+  const title = String(f.title ?? "").trim();
+  if (!title || title.length > 80) return { err: "Tittel må være 1–80 tegn." };
+  const description = String(f.description ?? "").trim();
+  if (description.length > 300) return { err: "Beskrivelsen kan være maks 300 tegn." };
+  if (!SIZES_KEYS.has(f.size)) return { err: "Velg størrelse." };
+  if (!["weekly", "monthly", "quarterly"].includes(f.interval)) return { err: "Velg hvor ofte." };
+  const day = Number(f.anchorDay);
+  const maxDay = f.interval === "weekly" ? 7 : 28;
+  if (!Number.isInteger(day) || day < 1 || day > maxDay)
+    return { err: f.interval === "weekly" ? "Dag må være 1–7 (1 = mandag)." : "Dag må være 1–28." };
+  const settings = await loadSettings();
+  const points = f.points === "" || f.points == null ? settings[SIZE_SETTING[f.size]] : Number(f.points);
+  if (!Number.isInteger(points) || points < 0 || points > 10000) return { err: "Poeng må være 0–10000." };
+  const dueDays = f.dueDays === "" || f.dueDays == null ? null : Number(f.dueDays);
+  if (dueDays != null && (!Number.isInteger(dueDays) || dueDays < 1 || dueDays > 365))
+    return { err: "Frist (dager etter) må være 1–365, eller tom." };
+
+  const names = { "#t": "title", "#d": "description", "#s": "size", "#p": "points", "#i": "interval", "#a": "anchorDay", "#k": "canSkip", "#ph": "photoRequired", "#dd": "dueDays" };
+  const values = { ":t": title, ":s": f.size, ":p": points, ":i": f.interval, ":a": day, ":k": f.canSkip === true, ":ph": f.photoRequired === true, ":ts": now(), ":by": user.id };
+  const sets = ["#t = :t", "#s = :s", "#p = :p", "#i = :i", "#a = :a", "#k = :k", "#ph = :ph", "updatedAt = :ts", "updatedBy = :by"];
+  const removes = [];
+  if (description) { sets.push("#d = :d"); values[":d"] = description; } else removes.push("#d");
+  if (dueDays != null) { sets.push("#dd = :dd"); values[":dd"] = dueDays; } else removes.push("#dd");
+  // Ny plan: regn denne perioden som gjort hvis dagen har passert, så det ikke kommer en ekstra oppgave nå
+  let note = "";
+  if (f.interval !== tpl.interval || day !== tpl.anchorDay) {
+    const today = todayOslo();
+    const { key, anchorDate } = periodFor(f.interval, day, today);
+    if (f.interval !== tpl.interval && today >= anchorDate) {
+      sets.push("lastPeriod = :lp");
+      values[":lp"] = key;
+    }
+    note = ` Neste oppgave legges ut ${describeSchedule({ interval: f.interval, anchorDay: day })}.`;
+  }
+  await db.send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: templateKey(id),
+      UpdateExpression: `SET ${sets.join(", ")}` + (removes.length ? ` REMOVE ${removes.join(", ")}` : ""),
+      ConditionExpression: "attribute_exists(PK)",
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: values,
+    }),
+  );
+  return { ok: `✅ Malen **${title}** er oppdatert. Endringen gjelder fra neste gang oppgaven legges ut.${note}` };
+}
+
+async function webEditMeetingTemplate(user, id, f) {
+  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
+  const tpl = await getItem(meetingTemplateKey(id));
+  if (!tpl) return { err: "Fant ikke møtemalen." };
+  const title = String(f.title ?? "").trim();
+  if (!title || title.length > 80) return { err: "Tittel må være 1–80 tegn." };
+  const m = /^([01]?\d|2[0-3])[:.]([0-5]\d)$/.exec(String(f.time ?? "").trim());
+  if (!m) return { err: "Klokkeslett må være TT:MM, f.eks. 18:30." };
+  const time = `${pad(Number(m[1]))}:${m[2]}`;
+  if (!["weekly", "biweekly", "monthly"].includes(f.interval)) return { err: "Velg hvor ofte." };
+  const day = Number(f.anchorDay);
+  const maxDay = f.interval === "monthly" ? 28 : 7;
+  if (!Number.isInteger(day) || day < 1 || day > maxDay)
+    return { err: f.interval === "monthly" ? "Dag må være 1–28." : "Dag må være 1–7 (1 = mandag)." };
+  const slots = f.slots === "" || f.slots == null ? null : Number(f.slots);
+  if (slots != null && (!Number.isInteger(slots) || slots < 1 || slots > 200)) return { err: "Plasser må være 1–200, eller tom." };
+  const leadDays = Number(f.leadDays ?? 0);
+  if (!Number.isInteger(leadDays) || leadDays < 0 || leadDays > 14) return { err: "«Legg ut dager før» må være 0–14." };
+
+  // Annenhver uke trenger en startdato. Behold den gamle hvis ukedagen er den samme.
+  let startDate = tpl.startDate;
+  if (f.interval === "biweekly" && (tpl.interval !== "biweekly" || tpl.anchorDay !== day || !startDate)) {
+    const today = todayOslo();
+    startDate = addDays(today, (day - isoWeekday(today) + 7) % 7);
+    if (Date.parse(osloLocalToIso(startDate, time)) <= Date.now()) startDate = addDays(startDate, 7);
+  }
+  const values = { ":t": title, ":tm": time, ":i": f.interval, ":a": day, ":sl": slots, ":r": f.required === true, ":ld": leadDays, ":ts": now(), ":by": user.id };
+  const sets = ["title = :t", "#tm = :tm", "#i = :i", "anchorDay = :a", "slots = :sl", "required = :r", "leadDays = :ld", "updatedAt = :ts", "updatedBy = :by"];
+  const names = { "#tm": "time", "#i": "interval" };
+  if (startDate) { sets.push("startDate = :sd"); values[":sd"] = startDate; }
+  if (f.channelId && /^\d{5,25}$/.test(f.channelId)) { sets.push("channelId = :c"); values[":c"] = f.channelId; }
+  await db.send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: meetingTemplateKey(id),
+      UpdateExpression: `SET ${sets.join(", ")}`,
+      ConditionExpression: "attribute_exists(PK)",
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: values,
+    }),
+  );
+  const updated = { ...tpl, title, time, interval: f.interval, anchorDay: day, slots, required: f.required === true, leadDays, startDate };
+  // Kanskje skal neste møte legges ut nå (f.eks. hvis «dager før» ble økt). Gjør det med en gang.
+  const spawned = await spawnMeetingFromTemplate(updated).catch(() => null);
+  return {
+    ok:
+      `✅ Møtemalen **${title}** er oppdatert: ${describeMeetingSchedule(updated)}. Møter som allerede er lagt ut, er ikke endret.` +
+      (spawned?.meeting ? ` Neste møte (${fmtDate(spawned.occ)}) ble lagt ut nå.` : ""),
+  };
+}
+
 // Hvilken melding i admin-kanalen hører et element til (slås opp her, ikke tatt fra skjemaet)
 async function webAdminRef(kind, id, uid) {
   const Key =
@@ -8151,6 +8258,8 @@ const webApi = {
   webNames,
   webDeleteUser,
   webCheckOut,
+  webEditTemplate,
+  webEditMeetingTemplate,
   presentNow,
   listTemplates,
   listMeetingTemplates,

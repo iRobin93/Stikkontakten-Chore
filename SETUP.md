@@ -610,3 +610,14 @@ Mangler noe, viser siden hvilke variabler som mangler. Ingen nye IAM-rettigheter
 - Møter kan ikke slettes (heller ikke i Discord ennå). Eksport finnes fortsatt bare som `/eksport`.
 - Forslag, ideer og gjester sendt inn **før** denne oppdateringen kan behandles på nettsiden, men knappene på den gamle meldingen i admin-kanalen blir stående. Trykker noen på dem, står det at det allerede er behandlet.
 - `/oppsett` finnes ikke på nettsiden. Kjør den i Discord.
+
+## Fase 28: redigere maler og møtemaler på nettsiden
+
+- Under **Oppgaver** og **Møter** har hver mal fått en **Rediger**-lenke. Alle feltene kan endres:
+  - **Gjentakende oppgaver:** tittel, beskrivelse, størrelse, poeng, hvor ofte, dag, frist (dager etter), krever bilde og kan være unødvendig.
+  - **Faste møter:** tittel, klokkeslett, hvor ofte, dag, plasser, hvor mange dager før det legges ut, kanal (hvis møtekanalen ikke er satt) og obligatorisk.
+- **Endringer gjelder fra neste gang** malen legger ut noe. Oppgaver og møter som allerede er lagt ut, endres ikke. En oppgave som allerede er ute, redigerer du under Oppgaver.
+- **Ingen doble oppgaver:** bytter du hvor ofte en oppgave gjentas, regnes denne perioden som gjort hvis dagen allerede har passert. Neste oppgave kommer da i neste periode. Bytter du bare dag, kommer det heller ikke en ekstra oppgave samme uke/måned.
+- **Ingen doble møter:** et møte som allerede er lagt ut for en dato, legges ikke ut på nytt. Øker du «legg ut dager før» så neste møte skal være ute allerede, legges det ut med en gang.
+- Bytter du til «annenhver uke» eller endrer ukedagen, starter annenhver-uke-rytmen på nytt fra neste gang den dagen kommer.
+- Redigering av maler finnes bare på nettsiden, ikke som slash-kommando.

@@ -280,6 +280,8 @@ function matchPage(path) {
     [/^\/admin\/oppgaver$/, pageTasks],
     [/^\/admin\/oppgaver\/([0-9a-f]{4,16})$/, pageTaskEdit],
     [/^\/admin\/moter$/, pageMeetings],
+    [/^\/admin\/maler\/([0-9a-f]{4,16})$/, pageTemplateEdit],
+    [/^\/admin\/motemaler\/([0-9a-f]{4,16})$/, pageMeetingTemplateEdit],
     [/^\/admin\/frivillige$/, pageVolunteers],
     [/^\/admin\/frivillige\/(\d{5,25})$/, pageVolunteer],
     [/^\/admin\/godkjenninger$/, pageApprovals],
@@ -727,6 +729,34 @@ function taskFormFields(api, t = {}) {
   </div>`;
 }
 
+const opt = (v, label, cur) => `<option value="${esc(v)}"${String(v) === String(cur) ? " selected" : ""}>${esc(label)}</option>`;
+
+// Felt for gjentakende oppgaver (brukes av «Ny mal» og redigering)
+function templateFields(api, t = {}) {
+  return `${taskFormFields(api, t).replace(/<label>Frist[\s\S]*?<\/label>/, "")}
+  <div class="row">
+    <label>Hvor ofte<select name="intervall">${opt("weekly", "Ukentlig", t.interval)}${opt("monthly", "Månedlig", t.interval)}${opt("quarterly", "Kvartalsvis", t.interval)}</select></label>
+    <label>Dag <span class="hint">(ukentlig: 1 = mandag … 7 = søndag. Ellers dag i måneden 1–28)</span><input type="number" name="dag" min="1" max="28" required value="${esc(t.anchorDay ?? "")}"></label>
+    <label>Frist (dager etter) <span class="hint">(tom = ingen frist)</span><input type="number" name="fristdager" min="1" max="365" value="${esc(t.dueDays ?? "")}"></label>
+  </div>`;
+}
+
+// Felt for møtemaler (brukes av «Ny møtemal» og redigering)
+function meetingTemplateFields(ctx, meta, t = {}) {
+  const fixed = ctx.settings.meetingChannelId;
+  const channelField = fixed
+    ? `<p class="small muted">Møtene legges ut i #${esc(meta?.channels?.find((c) => c.id === fixed)?.name ?? fixed)} (møtekanalen).</p>`
+    : `<label>Kanal${channelSelect("kanal", t.channelId ?? ctx.settings.hubChannelId, meta, { allowEmpty: false })}</label>`;
+  return `<div class="row"><label>Tittel<input type="text" name="tittel" maxlength="80" required value="${esc(t.title ?? "")}"></label>
+      <label>Klokkeslett<input type="time" name="klokkeslett" required value="${esc(t.time ?? "")}"></label>
+      <label>Hvor ofte<select name="intervall">${opt("weekly", "Hver uke", t.interval)}${opt("biweekly", "Annenhver uke", t.interval)}${opt("monthly", "Hver måned", t.interval)}</select></label>
+      <label>Dag <span class="hint">(ukedag 1–7, 1 = mandag. Månedlig: dag 1–28)</span><input type="number" name="dag" min="1" max="28" required value="${esc(t.anchorDay ?? "")}"></label></div>
+    <div class="row"><label>Plasser <span class="hint">(tom = ubegrenset)</span><input type="number" name="plasser" min="1" max="200" value="${esc(t.slots ?? "")}"></label>
+      <label>Legg ut dager før<input type="number" name="dagerfor" min="0" max="14" value="${esc(t.leadDays ?? ctx.settings.meetingLeadDays ?? 0)}"></label></div>
+    ${channelField}
+    <label class="check"><input type="checkbox" name="påkrevd" value="1"${t.required ? " checked" : ""}> Obligatorisk</label>`;
+}
+
 async function pageTasks(ctx) {
   const { api } = ctx;
   const [tasks, templates, meta] = await Promise.all([api.webOpenTasks(), api.listTemplates(), api.guildMeta().catch(() => null)]);
@@ -742,9 +772,9 @@ async function pageTasks(ctx) {
     .join("");
   const tplRows = templates
     .map(
-      (t) => `<tr><td><b>${esc(t.title)}</b><div>${taskFlags(t)}</div></td><td>${esc(api.INTERVALS[t.interval] ?? t.interval)}, ${esc(api.describeSchedule(t))}</td>
+      (t) => `<tr><td><b>${esc(t.title)}</b>${t.description ? `<div class="small muted">${esc(t.description)}</div>` : ""}<div>${taskFlags(t)}</div></td><td>${esc(api.INTERVALS[t.interval] ?? t.interval)}, ${esc(api.describeSchedule(t))}</td>
       <td>${esc(api.SIZES[t.size] ?? t.size)} · ${esc(t.points)} p${t.dueDays ? ` · frist +${esc(t.dueDays)} d` : ""}</td>
-      <td><form class="inline" method="post" action="/admin/do/tpl-delete">${hidden(ctx, "/admin/oppgaver")}<input type="hidden" name="id" value="${esc(t.id)}">
+      <td><a href="/admin/maler/${esc(t.id)}">Rediger</a> <form class="inline" method="post" action="/admin/do/tpl-delete">${hidden(ctx, "/admin/oppgaver")}<input type="hidden" name="id" value="${esc(t.id)}">
         <label class="check small"><input type="checkbox" name="confirm" value="1" required> sikker</label><button class="danger">Slett</button></form></td></tr>`,
     )
     .join("");
@@ -759,12 +789,7 @@ async function pageTasks(ctx) {
     ${templates.length ? `<div class="scroll"><table><tr><th>Mal</th><th>Når</th><th>Detaljer</th><th></th></tr>${tplRows}</table></div>` : '<p class="muted">Ingen maler.</p>'}
     <details><summary>Ny mal</summary>
     <form method="post" action="/admin/do/tpl-new">${hidden(ctx, "/admin/oppgaver")}
-      ${taskFormFields(api).replace(/<label>Frist[\s\S]*?<\/label>/, "")}
-      <div class="row">
-        <label>Hvor ofte<select name="intervall"><option value="weekly">Ukentlig</option><option value="monthly">Månedlig</option><option value="quarterly">Kvartalsvis</option></select></label>
-        <label>Dag <span class="hint">(ukentlig: 1 = mandag … 7 = søndag. Ellers dag i måneden 1–28)</span><input type="number" name="dag" min="1" max="28" required></label>
-        <label>Frist (dager etter) <span class="hint">(tom = ingen frist)</span><input type="number" name="fristdager" min="1" max="365"></label>
-      </div>
+      ${templateFields(api)}
       <button>Lag mal</button></form></details></div>`;
   return layout({ title: "Oppgaver", ctx, active: "/admin/oppgaver" }, body);
 }
@@ -894,7 +919,7 @@ async function pageMeetings(ctx) {
     .map(
       (t) => `<tr><td><b>${esc(t.title)}</b>${t.required ? ' <span class="tag warn">obligatorisk</span>' : ""}</td><td>${esc(api.describeMeetingSchedule(t))}</td>
       <td class="small">${t.slots ? `${esc(t.slots)} plasser · ` : ""}${t.leadDays ? `legges ut ${esc(t.leadDays)} d før` : "legges ut samme dag"}</td>
-      <td><form class="inline" method="post" action="/admin/do/mtpl-required">${hidden(ctx, "/admin/moter")}<input type="hidden" name="id" value="${esc(t.id)}"><input type="hidden" name="required" value="${t.required ? "0" : "1"}"><button class="sec">${t.required ? "Gjør frivillig" : "Gjør obligatorisk"}</button></form>
+      <td><a href="/admin/motemaler/${esc(t.id)}">Rediger</a> <form class="inline" method="post" action="/admin/do/mtpl-required">${hidden(ctx, "/admin/moter")}<input type="hidden" name="id" value="${esc(t.id)}"><input type="hidden" name="required" value="${t.required ? "0" : "1"}"><button class="sec">${t.required ? "Gjør frivillig" : "Gjør obligatorisk"}</button></form>
         <form class="inline" method="post" action="/admin/do/mtpl-delete">${hidden(ctx, "/admin/moter")}<input type="hidden" name="id" value="${esc(t.id)}"><label class="check small"><input type="checkbox" name="confirm" value="1" required> sikker</label><button class="danger">Slett</button></form></td></tr>`,
     )
     .join("");
@@ -918,14 +943,7 @@ async function pageMeetings(ctx) {
     ${templates.length ? `<div class="scroll"><table><tr><th>Mal</th><th>Når</th><th>Detaljer</th><th></th></tr>${tplRows}</table></div>` : '<p class="muted">Ingen møtemaler.</p>'}
     <details><summary>Ny møtemal</summary>
     <form method="post" action="/admin/do/mtpl-new">${hidden(ctx, "/admin/moter")}
-      <div class="row"><label>Tittel<input type="text" name="tittel" maxlength="80" required></label>
-        <label>Klokkeslett<input type="time" name="klokkeslett" required></label>
-        <label>Hvor ofte<select name="intervall"><option value="weekly">Hver uke</option><option value="biweekly">Annenhver uke</option><option value="monthly">Hver måned</option></select></label>
-        <label>Dag <span class="hint">(ukedag 1–7, 1 = mandag. Månedlig: dag 1–28)</span><input type="number" name="dag" min="1" max="28" required></label></div>
-      <div class="row"><label>Plasser<input type="number" name="plasser" min="1" max="200"></label>
-        <label>Legg ut dager før<input type="number" name="dagerfor" min="0" max="14" value="${esc(settings.meetingLeadDays ?? 0)}"></label></div>
-      ${channelField}
-      <label class="check"><input type="checkbox" name="påkrevd" value="1"> Obligatorisk</label>
+      ${meetingTemplateFields(ctx, meta)}
       <button>Lag møtemal</button></form></details></div>`;
   return layout({ title: "Møter", ctx, active: "/admin/moter" }, body);
 }
@@ -983,6 +1001,76 @@ async function actMtplRequired(ctx, form) {
 async function actMtplDelete(ctx, form) {
   if (!yes(form, "confirm")) return { err: "Kryss av for å bekrefte." };
   return fromResult(await cmd(ctx, "møtemal-slett", [{ name: "mal", value: form.get("id") }]));
+}
+
+/* ---------- Redigere maler ---------- */
+
+async function pageTemplateEdit(ctx, id) {
+  const { api } = ctx;
+  const t = (await api.listTemplates()).find((x) => x.id === id);
+  if (!t)
+    return layout({ title: "Mal", ctx, active: "/admin/oppgaver" }, `<div class="card"><h1>Fant ikke malen</h1><p><a href="/admin/oppgaver">Tilbake</a></p></div>`);
+  const names = await namesFor(ctx, []);
+  const body = `${flashHtml(ctx, names)}
+  <p><a href="/admin/oppgaver">← Oppgaver</a></p>
+  <h1>Gjentakende oppgave: ${esc(t.title)}</h1>
+  <div class="card">
+    <p class="small muted">Legges ut ${esc(api.INTERVALS[t.interval] ?? t.interval)}, ${esc(api.describeSchedule(t))}. Endringer gjelder fra neste gang oppgaven legges ut. Oppgaver som allerede er lagt ut, endres ikke (rediger dem under Oppgaver).</p>
+    <form method="post" action="/admin/do/tpl-edit">${hidden(ctx, `/admin/maler/${id}`)}<input type="hidden" name="id" value="${esc(id)}">
+      ${templateFields(api, t)}
+      <button>Lagre endringer</button></form></div>`;
+  return layout({ title: t.title, ctx, active: "/admin/oppgaver" }, body);
+}
+
+async function pageMeetingTemplateEdit(ctx, id) {
+  const { api } = ctx;
+  const [templates, meta] = await Promise.all([api.listMeetingTemplates(), api.guildMeta().catch(() => null)]);
+  const t = templates.find((x) => x.id === id);
+  if (!t)
+    return layout({ title: "Møtemal", ctx, active: "/admin/moter" }, `<div class="card"><h1>Fant ikke møtemalen</h1><p><a href="/admin/moter">Tilbake</a></p></div>`);
+  const names = await namesFor(ctx, []);
+  const body = `${flashHtml(ctx, names, meta)}
+  <p><a href="/admin/moter">← Møter</a></p>
+  <h1>Fast møte: ${esc(t.title)}</h1>
+  <div class="card">
+    <p class="small muted">Nå: ${esc(api.describeMeetingSchedule(t))}. Endringer gjelder fra neste møte som legges ut. Møter som allerede er lagt ut, endres ikke.</p>
+    <form method="post" action="/admin/do/mtpl-edit">${hidden(ctx, `/admin/motemaler/${id}`)}<input type="hidden" name="id" value="${esc(id)}">
+      ${meetingTemplateFields(ctx, meta, t)}
+      <button>Lagre endringer</button></form></div>`;
+  return layout({ title: t.title, ctx, active: "/admin/moter" }, body);
+}
+
+async function actTplEdit(ctx, form) {
+  const id = form.get("id");
+  if (!/^[0-9a-f]{4,16}$/.test(id ?? "")) return { err: "Ugyldig mal." };
+  const r = await ctx.api.webEditTemplate(ctx.user, id, {
+    title: form.get("tittel"),
+    description: form.get("beskrivelse"),
+    size: form.get("størrelse"),
+    points: (form.get("poeng") ?? "").trim(),
+    interval: form.get("intervall"),
+    anchorDay: intOrNull(form.get("dag")),
+    dueDays: (form.get("fristdager") ?? "").trim(),
+    canSkip: yes(form, "kan_være_unødvendig"),
+    photoRequired: yes(form, "bilde_påkrevd"),
+  });
+  return r.err ? r : { ok: r.ok };
+}
+
+async function actMtplEdit(ctx, form) {
+  const id = form.get("id");
+  if (!/^[0-9a-f]{4,16}$/.test(id ?? "")) return { err: "Ugyldig møtemal." };
+  const r = await ctx.api.webEditMeetingTemplate(ctx.user, id, {
+    title: form.get("tittel"),
+    time: form.get("klokkeslett"),
+    interval: form.get("intervall"),
+    anchorDay: intOrNull(form.get("dag")),
+    slots: (form.get("plasser") ?? "").trim(),
+    leadDays: intOrNull(form.get("dagerfor")) ?? 0,
+    required: yes(form, "påkrevd"),
+    channelId: ctx.settings.meetingChannelId ? null : form.get("kanal"),
+  });
+  return r.err ? r : { ok: r.ok };
 }
 
 /* ============================================================
@@ -1251,6 +1339,8 @@ const ACTIONS = {
   "task-delete": actTaskDelete,
   "tpl-new": actTplNew,
   "tpl-delete": actTplDelete,
+  "tpl-edit": actTplEdit,
+  "mtpl-edit": actMtplEdit,
   "meeting-new": actMeetingNew,
   "mtpl-new": actMtplNew,
   "mtpl-required": actMtplRequired,
