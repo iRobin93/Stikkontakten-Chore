@@ -135,7 +135,17 @@ const commands = [
       },
     ],
   },
-  { name: "leaderboard", description: "Se månedens aktive (hvis slått på)" },
+  {
+    name: "leaderboard",
+    description: "Se månedens aktive (bare du ser den)",
+    options: [
+      {
+        type: BOOLEAN,
+        name: "del_med_alle",
+        description: "Admin/leder: vis topplisten for alle i kanalen",
+      },
+    ],
+  },
 
   // ---- Admin/leder ----
   {
@@ -604,6 +614,11 @@ const commands = [
       { type: STRING, name: "verdi", description: "Ny verdi" },
     ],
   },
+  { name: "tilstede", description: "Se hvem som er sjekket inn på huset nå (admin/leder)" },
+  {
+    name: "innsjekk-knapp",
+    description: "Legg ut Sjekk inn/ut-knappen i denne kanalen (admin/leder)",
+  },
   {
     name: "pause",
     description: "Se, sett eller opphev pause fra påmelding (admin/leder)",
@@ -659,6 +674,8 @@ const STAFF = new Set([
   "innstillinger",
   "pause",
   "slett-bruker",
+  "tilstede",
+  "innsjekk-knapp",
 ]);
 if (process.env.HIDE_ADMIN_COMMANDS !== "0")
   for (const c of commands)

@@ -515,3 +515,39 @@ Kjør «Register Discord commands» (skjer automatisk ved push av `register.mjs`
 - Store bilder skaleres ned etter innstillingen «Bilde: maks størrelse i MB», som før.
 - Krever `lambda:InvokeFunction` (se IAM) og at boten har *Attach Files* i admin-kanalen (`/oppsett` gir det). Mangler noe, vises bildet som før via den midlertidige lenken.
 - Gjelder ferdigmeldinger sendt inn etter denne oppdateringen.
+
+## Fase 25: privat toppliste
+
+- **Frivillige** ser `/leaderboard` bare selv (privat svar), når topplisten er slått på (`leaderboardEnabled` = 1). Står de ikke blant de 5 øverste, ser de i tillegg sine egne poeng for måneden. Ingen andre ser at de spurte.
+- **Admin og ledere** kan alltid se topplisten privat, også når den er av for frivillige.
+- **Dele med alle:** `/leaderboard del_med_alle:True` (bare admin/ledere) legger topplisten ut i kanalen for alle. Navnene vises uten å varsle noen. Frivillige som prøver, får beskjed om at bare ledere kan dele.
+- `leaderboardEnabled` styrer nå bare om frivillige kan se den. Standard er fortsatt av.
+- Kjør «Register Discord commands» (skjer automatisk ved push av `register.mjs`) så det nye valget dukker opp.
+
+## Fase 26: innsjekk på huset utenom åpningstid
+
+Frivillige som er på Stikkontakten utenom åpningstid, kan sjekke inn og ut med knapper. Det gir **ingen poeng** og teller **ikke** for streak. Det er bare så de voksne vet hvem som er på huset.
+
+**Oppsett**
+
+- Kjør `/oppsett` på nytt. Den lager kanalen `#innsjekk` (synlig for frivillige og ledere) og legger ut knappene **✅ Sjekk inn** og **👋 Sjekk ut**. Fest meldingen.
+- Vil du heller ha knappene i en annen kanal: kjør `/innsjekk-knapp` der (admin/ledere).
+
+**Slik virker det**
+
+- **Sjekk inn:** den frivillige får et privat svar med klokkeslett og når de blir sjekket ut automatisk. Trykker man to ganger, står det at man allerede er sjekket inn.
+- **Sjekk ut:** privat svar med hvor lenge man var der.
+- **Automatisk utsjekk:** alle som fortsatt er sjekket inn, sjekkes ut **kl. 23** (timesjobben, ingen ny schedule). Sjekker noen inn etter kl. 23, sjekkes de ut etter 12 timer. Endre tidspunktet med `/innstillinger innstilling:presenceAutoOutHour verdi:22`.
+- Den som ble sjekket ut automatisk, får **ingen melding om natta**. Neste gang de sjekker inn, står det «Sist glemte du å sjekke ut, så jeg gjorde det kl. 23:00».
+- Bare de med Frivillig-rollen (og admin/ledere) kan sjekke inn.
+
+**Hvem ser hvem som er her**
+
+- **Bare admin og ledere.** Frivillige ser ikke hvem andre som er sjekket inn.
+- Admin-kanalen har én melding, **🏠 På Stikkontakten nå**, som oppdateres av seg selv. Den *redigeres*, så ingen får varsel. Bare første gang (eller hvis den slettes) lages en ny melding. Fest den gjerne.
+- `/tilstede` viser det samme privat, uansett kanal.
+
+**Data**
+
+- Hvert besøk lagres (inn, ut, antall minutter, og om det var automatisk). `/slett-bruker` sletter også disse.
+- Besøkene er ikke med i `/eksport` ennå.

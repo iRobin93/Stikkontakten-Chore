@@ -73,6 +73,9 @@ const DEFAULT_SETTINGS = {
   // uten å ha sluppet/meldt seg av.
   noShowLimit: 0,
   noShowPauseDays: 14,
+  // Innsjekk på Stikkontakten utenom åpningstid
+  presenceChannelId: null, // kanalen med Sjekk inn/ut-knappen (settes av /oppsett eller /innsjekk-knapp)
+  presenceAutoOutHour: 23, // alle som fortsatt er sjekket inn, sjekkes ut kl. 23 (norsk tid)
   noShowWindowDays: 90,
   // Takk, idé, ny gjest
   thanksPoints: 2,
@@ -222,6 +225,13 @@ const SETTING_DEFS = {
     max: 5,
     label: "Multiplikator: maks totalt (f.eks. 1,5)",
   },
+  presenceChannelId: { type: "id", label: "Innsjekk: kanal med Sjekk inn/ut-knappen" },
+  presenceAutoOutHour: {
+    type: "int",
+    min: 0,
+    max: 23,
+    label: "Innsjekk: alle sjekkes ut automatisk kl. (norsk tid)",
+  },
   streakFreeSkips: {
     type: "int",
     min: 0,
@@ -275,7 +285,7 @@ const SETTING_DEFS = {
     type: "int",
     min: 0,
     max: 1,
-    label: "Toppliste (1 = på, 0 = av)",
+    label: "Toppliste for frivillige, privat visning (1 = på, 0 = av). Ledere kan alltid se og dele den",
   },
   photoChannelId: { type: "id", label: "Bildekanal (#før-og-etter)" },
   volunteerRoleId: {
@@ -2150,16 +2160,18 @@ async function runJob(job, event = {}) {
         console.error("Kunne ikke sende utsatte meldinger:", e);
         return { error: e.message };
       });
-      const [checkins, reminders] = await Promise.allSettled([
+      const [checkins, reminders, presence] = await Promise.allSettled([
         runCheckins(),
         runMeetingReminders(),
+        runPresenceAutoOut(),
       ]);
-      for (const r of [checkins, reminders])
+      for (const r of [checkins, reminders, presence])
         if (r.status === "rejected") console.error("Timesjobb feilet:", r.reason);
       return {
         flushed,
         checkins: checkins.value ?? String(checkins.reason),
         reminders: reminders.value ?? String(reminders.reason),
+        presence: presence.value ?? String(presence.reason),
       };
     }
     case "nightly":
@@ -2519,6 +2531,8 @@ const COMMANDS = {
   leaderboard: cmdLeaderboard,
   pause: cmdPause,
   hjelp: cmdHjelp,
+  tilstede: cmdTilstede,
+  "innsjekk-knapp": cmdInnsjekkKnapp,
   "slett-bruker": cmdSlettBruker,
 };
 
@@ -2773,6 +2787,12 @@ async function handleComponent(i) {
 
     case "help":
       return message(helpPayload(i, await loadSettings()));
+
+    case "pres_in":
+      return presenceCheckIn(i);
+
+    case "pres_out":
+      return presenceCheckOut(i);
 
     case "join_vol":
       return joinVolunteer(i);
@@ -5031,37 +5051,53 @@ async function guestReject(i, guestId) {
  * Fase 3: /leaderboard og månedens frivillige
  * ============================================================ */
 
-async function cmdLeaderboard() {
+// /leaderboard: frivillige ser listen privat (når den er slått på). Admin/ledere kan alltid se den,
+// og kan dele den med alle i kanalen med del_med_alle:True.
+async function cmdLeaderboard(i, opts = {}, userId) {
   const settings = await loadSettings();
-  if (!settings.leaderboardEnabled)
+  const staff = canManage(i);
+  const share = opts.del_med_alle === true;
+  if (share && !staff)
+    return ephemeral("Bare admin og ledere kan dele topplisten med alle. Du kan se den selv med `/leaderboard` 🙂");
+  if (!settings.leaderboardEnabled && !staff)
     return ephemeral("Topplisten er ikke slått på akkurat nå 🙂");
   const key = todayOslo().slice(0, 7);
-  const rows = (
+  const all = (
     await queryAll({
       KeyConditionExpression: "PK = :p",
       ExpressionAttributeValues: { ":p": `MONTH#${key}` },
     })
   )
     .filter((r) => (r.earned ?? 0) > 0)
-    .sort((a, b) => b.earned - a.earned)
-    .slice(0, 5);
+    .sort((a, b) => b.earned - a.earned);
+  const rows = all.slice(0, 5);
   const [, m] = key.split("-");
+  const month = MONTHS[Number(m) - 1];
   if (!rows.length)
-    return ephemeral(
-      `Ingen poeng er delt ut i ${MONTHS[Number(m) - 1]} ennå. Det er god plass! 🙂`,
+    return ephemeral(`Ingen poeng er delt ut i ${month} ennå. Det er god plass! 🙂`);
+
+  const embed = {
+    title: `Aktive i ${month}`,
+    description: rows.map((r) => `🌟 <@${r.userId}> · ${r.earned} poeng`).join("\n"),
+    color: 0x5865f2,
+    footer: { text: "Alle bidrag teller, store som små 💙" },
+  };
+  if (share) return message({ embeds: [embed] }); // synlig for alle, uten å varsle noen
+
+  // Privat: vis også hvordan det går med deg selv
+  const mine = all.find((r) => r.userId === userId);
+  const extra = [];
+  if (mine && !rows.includes(mine))
+    extra.push(`Du har **${mine.earned} poeng** denne måneden. Fortsett sånn! 💪`);
+  else if (!mine && !staff) extra.push("Du har ikke fått poeng denne måneden ennå. Ta en oppgave med `/oppgaver`!");
+  if (staff)
+    extra.push(
+      settings.leaderboardEnabled
+        ? "_Bare du ser dette. Del med alle i kanalen med `/leaderboard del_med_alle:True`._"
+        : "_Bare du ser dette. Topplisten er av for frivillige, men du kan dele den med `/leaderboard del_med_alle:True`._",
     );
-  return message({
-    embeds: [
-      {
-        title: `Aktive i ${MONTHS[Number(m) - 1]}`,
-        description: rows
-          .map((r) => `🌟 <@${r.userId}> · ${r.earned} poeng`)
-          .join("\n"),
-        color: 0x5865f2,
-        footer: { text: "Alle bidrag teller, store som små 💙" },
-      },
-    ],
-  });
+  if (extra.length) embed.description += `\n\n${extra.join("\n")}`;
+  return message({ flags: 64, embeds: [embed] });
 }
 
 async function runMonthly() {
@@ -6608,6 +6644,13 @@ const SETUP_CHANNELS = [
       "Alle møter legges ut her. Meld deg på, meld forfall og sjekk inn med knappene.",
   },
   {
+    keys: ["presenceChannelId"],
+    name: "innsjekk",
+    access: "volunteers",
+    topic:
+      "Er du på Stikkontakten utenom åpningstid? Trykk Sjekk inn når du kommer og Sjekk ut når du går.",
+  },
+  {
     keys: ["volunteerChannelId"],
     name: "bli-frivillig",
     access: "public",
@@ -6873,6 +6916,7 @@ async function runSetup(p) {
 
     // ---- Kanaler ----
     let newVolunteerChannel = false;
+    let newPresenceChannel = false;
     for (const spec of SETUP_CHANNELS) {
       const [primary, ...extra] = spec.keys;
       const stored = chanById.get(settings[primary]);
@@ -6902,6 +6946,7 @@ async function runSetup(p) {
           );
           how = "laget nå";
           if (primary === "volunteerChannelId") newVolunteerChannel = true;
+          if (primary === "presenceChannelId") newPresenceChannel = true;
         } catch (err) {
           channelLines.push(`• #${spec.name}: ❌ ${setupError(err, "Manage Channels")}`);
           continue;
@@ -6978,6 +7023,16 @@ async function runSetup(p) {
       );
     }
 
+    // ---- Sjekk inn/ut-knappen ----
+    if (updates.presenceChannelId && (newPresenceChannel || p.postButton)) {
+      try {
+        await postToChannel(updates.presenceChannelId, presenceButtonPayload(await loadSettings()));
+        steps.push(`Fest innsjekk-meldingen i <#${updates.presenceChannelId}> (høyreklikk → Fest melding).`);
+      } catch (err) {
+        warnings.push(`Fikk ikke lagt ut innsjekk-knappen: ${channelErrorHint(err)}`);
+      }
+    }
+
     // ---- Rollekravet slås på første gang Frivillig-rollen settes ----
     if (!settings.volunteerRoleId && updates.volunteerRoleId) {
       const queued = await dispatchAsync({
@@ -7052,6 +7107,220 @@ async function runSetup(p) {
 }
 
 /* ============================================================
+ * Innsjekk på Stikkontakten utenom åpningstid
+ * Frivillige trykker Sjekk inn / Sjekk ut. Ingen poeng og ingen streak: det er bare en oversikt
+ * over hvem som er der. Bare admin/ledere ser hvem som er inne: én melding i admin-kanalen som
+ * redigeres (redigering varsler ingen), og /tilstede. Alle sjekkes ut automatisk om kvelden.
+ * ============================================================ */
+
+const PRESENCE_PK = "PRESENCE#active";
+const presenceKey = (uid) => ({ PK: PRESENCE_PK, SK: `USER#${uid}` });
+const osloClock = (iso) =>
+  new Date(iso).toLocaleTimeString("nb-NO", { timeZone: "Europe/Oslo", hour: "2-digit", minute: "2-digit" });
+const fmtDuration = (ms) => {
+  const min = Math.max(1, Math.round(ms / 60000));
+  const h = Math.floor(min / 60);
+  return h ? `${h} t ${min % 60} min` : `${min} min`;
+};
+
+function presenceButtonPayload(settings) {
+  const hour = String(settings.presenceAutoOutHour ?? 23).padStart(2, "0");
+  return {
+    embeds: [
+      {
+        title: "🏠 Er du på Stikkontakten?",
+        description:
+          "Er du her utenom åpningstid, trykk **Sjekk inn** når du kommer og **Sjekk ut** når du går.\n" +
+          `Glemmer du å sjekke ut, gjør jeg det automatisk kl. ${hour}.\n\n` +
+          "Bare de voksne lederne ser hvem som er her. Det gir ingen poeng, det er bare så de vet hvem som er på huset 💙",
+        color: 0x57f287,
+      },
+    ],
+    components: [
+      {
+        type: 1,
+        components: [button(3, "✅ Sjekk inn", "pres_in"), button(2, "👋 Sjekk ut", "pres_out")],
+      },
+    ],
+    allowed_mentions: { parse: [] },
+  };
+}
+
+async function presentNow() {
+  return (
+    await queryAll({
+      KeyConditionExpression: "PK = :p",
+      ExpressionAttributeValues: { ":p": PRESENCE_PK },
+    })
+  ).sort((a, b) => a.checkedInAt.localeCompare(b.checkedInAt));
+}
+
+function presenceBoardPayload(people) {
+  const lines = people.map((x) => `• <@${x.userId}> siden ${osloClock(x.checkedInAt)}`);
+  return {
+    content: "",
+    embeds: [
+      {
+        title: `🏠 På Stikkontakten nå (${people.length})`,
+        description: (lines.length ? lines.join("\n") : "Ingen er sjekket inn.").slice(0, 4000),
+        color: people.length ? 0x57f287 : 0x99aab5,
+        footer: { text: "Oppdateres av seg selv. Ingen får varsel. Se også /tilstede." },
+        timestamp: now(),
+      },
+    ],
+    allowed_mentions: { parse: [] },
+  };
+}
+
+// Oppdaterer oversikten i admin-kanalen. Redigerer samme melding, så ingen får varsel.
+// Finnes ikke meldingen (første gang eller slettet), lages en ny.
+async function refreshPresenceBoard(settings) {
+  settings = settings ?? (await loadSettings());
+  if (!settings.adminChannelId) return;
+  const body = presenceBoardPayload(await presentNow());
+  if (settings.presenceBoardMessageId && settings.presenceBoardChannelId === settings.adminChannelId) {
+    try {
+      await discord(`/channels/${settings.adminChannelId}/messages/${settings.presenceBoardMessageId}`, {
+        method: "PATCH",
+        body,
+      });
+      return;
+    } catch (err) {
+      if (err.status !== 404) throw err;
+    }
+  }
+  const msg = await postToChannel(settings.adminChannelId, body);
+  await saveSettings({ presenceBoardMessageId: msg.id, presenceBoardChannelId: settings.adminChannelId });
+}
+
+async function presenceCheckIn(i) {
+  const settings = await loadSettings();
+  if (!isVolunteer(i, settings) && !canManage(i)) return notVolunteerReply(settings);
+  const uid = userOf(i).id;
+  const ts = now();
+  try {
+    await db.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...presenceKey(uid), entity: "PRESENCE", userId: uid, checkedInAt: ts },
+        ConditionExpression: "attribute_not_exists(PK)",
+      }),
+    );
+  } catch (err) {
+    if (err.name !== "ConditionalCheckFailedException") throw err;
+    const cur = await getItem(presenceKey(uid));
+    return ephemeral(
+      `Du er allerede sjekket inn${cur ? ` (siden kl. ${osloClock(cur.checkedInAt)})` : ""}. Trykk **Sjekk ut** når du går 🙂`,
+    );
+  }
+  // Ble du sjekket ut automatisk sist? Si fra nå, i stedet for å sende melding om natta.
+  const [last] = (
+    await db
+      .send(
+        new QueryCommand({
+          TableName: TABLE,
+          KeyConditionExpression: "PK = :p AND begins_with(SK, :v)",
+          ExpressionAttributeValues: { ":p": `USER#${uid}`, ":v": "VISIT#" },
+          ScanIndexForward: false,
+          Limit: 1,
+        }),
+      )
+      .catch(() => ({ Items: [] }))
+  ).Items ?? [];
+  await withTimeout(refreshPresenceBoard(settings), 1500);
+  const hour = String(settings.presenceAutoOutHour).padStart(2, "0");
+  return ephemeral(
+    `✅ Du er sjekket inn kl. ${osloClock(ts)}. Husk å trykke **Sjekk ut** når du går! Glemmer du det, sjekker jeg deg ut kl. ${hour}.` +
+      (last?.auto ? `\n_PS: Sist glemte du å sjekke ut, så jeg gjorde det kl. ${osloClock(last.checkedOutAt)}._` : ""),
+  );
+}
+
+// Sjekker ut én person og lagrer besøket. auto = gjort av kveldsjobben.
+async function checkOutUser(uid, { at = now(), auto = false } = {}) {
+  const cur = await getItem(presenceKey(uid));
+  if (!cur) return null;
+  const r = await transact([
+    {
+      Delete: {
+        TableName: TABLE,
+        Key: presenceKey(uid),
+        ConditionExpression: "checkedInAt = :c",
+        ExpressionAttributeValues: { ":c": cur.checkedInAt },
+      },
+    },
+    {
+      Put: {
+        TableName: TABLE,
+        Item: {
+          PK: `USER#${uid}`,
+          SK: `VISIT#${cur.checkedInAt}`,
+          entity: "VISIT",
+          userId: uid,
+          checkedInAt: cur.checkedInAt,
+          checkedOutAt: at,
+          minutes: Math.max(0, Math.round((Date.parse(at) - Date.parse(cur.checkedInAt)) / 60000)),
+          ...(auto ? { auto: true } : {}),
+        },
+      },
+    },
+  ]);
+  return r.ok ? { ...cur, checkedOutAt: at } : null;
+}
+
+async function presenceCheckOut(i) {
+  const uid = userOf(i).id;
+  const done = await checkOutUser(uid);
+  if (!done) return ephemeral("Du er ikke sjekket inn akkurat nå 🙂");
+  await withTimeout(refreshPresenceBoard(), 1500);
+  return ephemeral(
+    `👋 Du er sjekket ut kl. ${osloClock(done.checkedOutAt)} (${fmtDuration(Date.parse(done.checkedOutAt) - Date.parse(done.checkedInAt))}). Takk for i dag!`,
+  );
+}
+
+// Timesjobben: sjekk ut alle som sjekket inn før siste «kl. 23». Tåler at en kjøring uteblir.
+async function runPresenceAutoOut() {
+  const settings = await loadSettings();
+  const hour = String(settings.presenceAutoOutHour ?? 23).padStart(2, "0");
+  const today = todayOslo();
+  let cutoff = osloLocalToIso(today, `${hour}:00`);
+  if (Date.now() < Date.parse(cutoff)) cutoff = osloLocalToIso(addDays(today, -1), `${hour}:00`);
+  // Sikkerhetsgrense: sjekker noen inn etter kl. 23, sjekkes de ut etter 12 timer i stedet for neste kveld
+  const MAX_MS = 12 * 3600000;
+  let out = 0;
+  for (const x of await presentNow()) {
+    const maxAt = new Date(Date.parse(x.checkedInAt) + MAX_MS).toISOString();
+    const at = x.checkedInAt < cutoff ? cutoff : Date.now() >= Date.parse(maxAt) ? maxAt : null;
+    if (at && (await checkOutUser(x.userId, { at, auto: true }))) out++;
+  }
+  if (out) await refreshPresenceBoard(settings).catch((e) => console.warn("Oversikten feilet", e.message));
+  return { autoOut: out };
+}
+
+// /tilstede (admin/ledere): hvem er her nå, privat
+async function cmdTilstede(i) {
+  if (!canManage(i)) return ephemeral(NO_ACCESS);
+  const people = await presentNow();
+  return message({ flags: 64, ...presenceBoardPayload(people) });
+}
+
+// /innsjekk-knapp (admin/ledere): legg ut Sjekk inn/ut-knappen i denne kanalen
+async function cmdInnsjekkKnapp(i) {
+  if (!canManage(i)) return ephemeral(NO_ACCESS);
+  const settings = await loadSettings();
+  try {
+    await postToChannel(i.channel_id, presenceButtonPayload(settings));
+  } catch (err) {
+    console.error("Kunne ikke poste innsjekk-knapp", err.message);
+    return ephemeral(
+      "Jeg fikk ikke postet i denne kanalen. Gi meg tillatelsene *Se kanal*, *Send meldinger* og *Bygg inn lenker* her.",
+    );
+  }
+  await saveSettings({ presenceChannelId: i.channel_id });
+  await withTimeout(refreshPresenceBoard(), 1200);
+  return ephemeral("✅ Innsjekk-knappen er lagt ut. Fest meldingen (høyreklikk → Fest melding) så den blir stående.");
+}
+
+/* ============================================================
  * /hjelp: kort forklaring for frivillige (og admin-kommandoer for admin/ledere)
  * Teksten følger innstillingene, så den aldri forklarer regler som er slått av.
  * ============================================================ */
@@ -7088,7 +7357,14 @@ function helpPayload(i, settings) {
         : ""),
     "• Nivåer: Rekrutt → Veteran → Legende",
   );
-  if (s.leaderboardEnabled === 1) lines.push("• `/leaderboard` viser månedens aktive");
+  if (s.leaderboardEnabled === 1) lines.push("• `/leaderboard` viser månedens aktive (bare du ser den)");
+  if (s.presenceChannelId)
+    lines.push(
+      "",
+      "🏠 **På huset utenom åpningstid?**",
+      `• Trykk «Sjekk inn» i <#${s.presenceChannelId}> når du kommer, og «Sjekk ut» når du går`,
+      `• Glemmer du det, sjekker jeg deg ut kl. ${String(s.presenceAutoOutHour).padStart(2, "0")}. Bare lederne ser hvem som er her`,
+    );
   lines.push(
     "",
     "💙 **Mer du kan gjøre**",
@@ -7121,9 +7397,10 @@ function helpPayload(i, settings) {
         "• Oppgaver: `/oppgave-ny`, `/oppgave-rediger`, `/oppgave-slett`",
         "• Gjentakende: `/mal-ny`, `/mal-liste`, `/mal-slett`",
         "• Møter: `/møte`, `/møtemal-ny`, `/møtemal-liste`, `/møtemal-rediger`, `/møtemal-slett`",
-        "• Poeng: `/poeng-juster`, `/logg`, `/pause`",
+        "• Poeng: `/poeng-juster`, `/logg`, `/pause`, `/leaderboard del_med_alle:True`",
         "• Oppsett: `/oppsett`, `/innstillinger`, `/frivillig-knapp`, `/frivillig-synk`",
         "• Data: `/eksport`, `/slett-bruker`",
+        "• Hvem er på huset: `/tilstede` (oversikten i admin-kanalen oppdateres av seg selv), `/innsjekk-knapp`",
         "Godkjenninger, forslag, ideer og gjester kommer i admin-kanalen med knapper. Mer i SETUP.md.",
       ].join("\n"),
       color: 0xe67e22,
@@ -7464,6 +7741,10 @@ async function runDeleteUser(p) {
       );
       scrubbed++;
     }
+
+    // Var personen sjekket inn på huset, oppdateres oversikten i admin-kanalen
+    if (mine.some((it) => it.PK === PRESENCE_PK))
+      await refreshPresenceBoard().catch((e) => console.warn("Oversikten feilet", e.message));
 
     // Nivårollene speiler poengene, så de fjernes også (Frivillig-rollen får stå)
     resetSettingsCache(); // CONFIG kan ha blitt anonymisert (setupBy)
