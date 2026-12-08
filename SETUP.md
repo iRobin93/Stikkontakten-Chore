@@ -696,3 +696,27 @@ Det trengs ingen ny kode eller omstart. Er det ikke slått på, viser siden bare
 - Klikk på et navn for poenglogg, justering, pause og sletting. Det virker også for de uten poeng.
 
 Medlemslisten hentes på nytt hvert 5. minutt, så nye frivillige dukker opp innen 5 minutter. Navnene hentes samtidig, så siden blir ikke tregere med mange frivillige. Boter vises aldri.
+
+## Fase 34: oppgaver lukkes når fristen går ut
+
+**Slik virker det**
+
+- Timesjobben lukker åpne oppgaver der fristen har gått ut, innen en time etter fristen. Uten klokkeslett gjelder fristen ut dagen, så de lukkes like etter midnatt.
+- **Posten slettes fra `#oppgaver`**, og en kopi legges i **`#oppgave-arkiv`**: tittel, beskrivelse, poeng, frist, når den ble lagt ut, og hvem som var påmeldt.
+- **«🔁 Legg ut igjen»** på arkivkopien spør om ny frist (eller ingen) og legger oppgaven ut på nytt i `#oppgaver`, med varsel som en ny oppgave. Arkivkopien viser da «Lagt ut igjen av …». Det samme finnes på nettsiden under **Oppgaver → ⏰ Fristen gikk ut**.
+- **Påmeldte** får en vennlig DM om at fristen gikk ut og påmeldingen er avsluttet. Er pause ved uteblivelser slått på, teller det som en uteblivelse (som før).
+- **Lukkes aldri:** oppgaver som er ferdigmeldt og venter på godkjenning, og oppgaver uten frist.
+
+**Oppsett**
+
+- Kjør `/oppsett` på nytt. Den lager `#oppgave-arkiv` (bare admin og ledere ser den). Uten arkivkanal havner kopiene i admin-kanalen.
+- Slå av med `expireAtDeadline` = 0 (nettsiden: Innstillinger → Oppgaver og poeng). Da er alt som før.
+
+**⚠️ Første gang etter oppdateringen:** alle åpne oppgaver der fristen allerede har gått ut, lukkes ved første timesjobb, og påmeldte får DM. Se gjerne over listen på nettsiden (Oppgaver) før du deployer, og gi nye frister til det som fortsatt skal gjøres.
+
+## Fase 35: slettede oppgaver arkiveres også
+
+- **Sletter du en oppgave** (`/oppgave-slett` eller nettsiden), slettes posten fra `#oppgaver` i stedet for å bli stående overstreket. En kopi legges i `#oppgave-arkiv` (eller admin-kanalen) med «🗑️ Slettet av …», hvem som var påmeldt, og knappen **«🔁 Legg ut igjen»**. Slettet du noe ved en feil, kan du hente det tilbake derfra.
+- Påmeldte får beskjed på DM som før. Svaret på `/oppgave-slett` sier hvor kopien ligger.
+- **Nettsiden:** Oppgaver → **🗄️ Arkiv: lukket og slettet (siste 60 dager)** viser begge deler, merket «slettet av …» eller «frist ute», og kan legge dem ut igjen.
+- **Gjentakende oppgaver ingen tok:** når neste periodes oppgave legges ut, slettes den gamle posten nå helt (før ble den stående overstreket). Disse arkiveres ikke, siden en ny kopi allerede er ute.

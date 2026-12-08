@@ -563,13 +563,13 @@ async function pageDashboard(ctx) {
  * ============================================================ */
 
 const SETTING_GROUPS = [
-  ["Oppgaver og poeng", ["pointsSmall", "pointsMedium", "pointsLarge", "maxActiveTasks", "taskTrustMode", "checkinDays", "skipPointsPct", "untakenAlertDays", "taskPingRole"]],
+  ["Oppgaver og poeng", ["expireAtDeadline", "pointsSmall", "pointsMedium", "pointsLarge", "maxActiveTasks", "taskTrustMode", "checkinDays", "skipPointsPct", "untakenAlertDays", "taskPingRole"]],
   ["Møter", ["meetingPoints", "meetingCheckinBeforeMin", "meetingCheckinAfterMin", "meetingReminderMin", "meetingReminderPing", "meetingPingRole", "meetingLeadDays"]],
   ["Nivå, streak og bonuser", ["levelVeteranPoints", "levelLegendPoints", "streakStep", "streakMax", "multiplierCap", "streakFreeSkips", "thanksPoints", "thanksMaxPerWeek", "ideaPoints", "guestPoints", "guestMaxPerWeek", "leaderboardEnabled"]],
   ["Pause ved uteblivelser", ["noShowLimit", "noShowPauseDays", "noShowWindowDays"]],
   ["Stille timer og innsjekk på huset", ["quietStart", "quietEnd", "presenceAutoOutHour"]],
   ["Bilder", ["photoMaxMb"]],
-  ["Kanaler", ["adminChannelId", "taskChannelId", "hubChannelId", "meetingChannelId", "presenceChannelId", "summaryChannelId", "fallbackChannelId", "photoChannelId", "shoutoutChannelId", "volunteerChannelId", "categoryId"]],
+  ["Kanaler", ["adminChannelId", "taskChannelId", "archiveChannelId", "hubChannelId", "meetingChannelId", "presenceChannelId", "summaryChannelId", "fallbackChannelId", "photoChannelId", "shoutoutChannelId", "volunteerChannelId", "categoryId"]],
   ["Roller", ["adminRoleId", "leaderRoleId", "volunteerRoleId", "roleRecruitId", "roleVeteranId", "roleLegendId"]],
 ];
 
@@ -838,10 +838,27 @@ function meetingTemplateFields(ctx, meta, t = {}) {
 
 async function pageTasks(ctx) {
   const { api } = ctx;
-  const [tasks, templates, meta] = await Promise.all([api.webOpenTasks(), api.listTemplates(), api.guildMeta().catch(() => null)]);
+  const [tasks, templates, meta, expired] = await Promise.all([
+    api.webOpenTasks(),
+    api.listTemplates(),
+    api.guildMeta().catch(() => null),
+    api.webExpiredTasks ? api.webExpiredTasks() : [],
+  ]);
   const dueKey = (t) => (t.deadline ? `${t.deadline} ${t.deadlineTime ?? "23:59"}` : "9");
   tasks.sort((a, b) => dueKey(a).localeCompare(dueKey(b)) || (a.createdAt ?? "").localeCompare(b.createdAt ?? ""));
-  const names = await namesFor(ctx, tasks.flatMap((t) => [...t.signed, t.claimedBy]));
+  const names = await namesFor(ctx, [...tasks.flatMap((t) => [...t.signed, t.claimedBy]), ...expired.flatMap((t) => [...(t.expiredSignups ?? []), t.deletedBy])]);
+  const expiredRows = expired
+    .map(
+      (t) => `<tr><td><b>${esc(t.title)}</b>${t.templateId ? ' <span class="tag">gjentakende</span>' : ""}</td>
+      <td>${t.status === "deleted" ? `<span class="tag warn">slettet${/^\d+$/.test(t.deletedBy ?? "") ? ` av ${nameOf(names, t.deletedBy)}` : ""}</span>` : '<span class="tag">frist ute</span>'}<div class="small muted">${esc(fmtDateTime(t.closedAt))}</div></td>
+      <td>${t.deadline ? esc(api.fmtDeadline(t)) : "–"}</td>
+      <td class="small">${(t.expiredSignups ?? []).length ? t.expiredSignups.map((u) => nameOf(names, u)).join(", ") : '<span class="muted">ingen</span>'}</td>
+      <td><details><summary>Legg ut igjen</summary>
+        <form method="post" action="/admin/do/task-reopen">${hidden(ctx, "/admin/oppgaver")}<input type="hidden" name="id" value="${esc(t.id)}">
+          <label>Ny frist <span class="hint">(tom = ingen frist)</span><span class="pair"><input type="date" name="frist"><input type="time" name="fristkl" aria-label="Klokkeslett"></span></label>
+          <button>🔁 Legg ut igjen</button></form></details></td></tr>`,
+    )
+    .join("");
   const rows = tasks
     .map(
       (t) => `<tr><td><b>${esc(t.title)}</b>${t.description ? `<div class="small muted">${esc(t.description)}</div>` : ""}<div>${taskFlags(t)}</div></td>
@@ -862,6 +879,13 @@ async function pageTasks(ctx) {
   <h1>Oppgaver</h1>
   <div class="card"><h2>Åpne oppgaver (${tasks.length})</h2>
     ${tasks.length ? `<div class="scroll"><table><tr><th>Oppgave</th><th>Størrelse</th><th>Poeng</th><th>Frist</th><th>Påmeldt</th><th></th></tr>${rows}</table></div>` : '<p class="muted">Ingen åpne oppgaver.</p>'}</div>
+  ${
+    expired.length
+      ? `<div class="card"><h2>🗄️ Arkiv: lukket og slettet (siste 60 dager)</h2>
+    <div class="scroll"><table><tr><th>Oppgave</th><th>Hva skjedde</th><th>Frist</th><th>Var påmeldt</th><th></th></tr>${expiredRows}</table></div>
+    <p class="small muted">Oppgaver lukkes når fristen går ut, eller når de slettes. Kopiene ligger i ${ctx.settings.archiveChannelId ? "arkivkanalen" : "admin-kanalen"} i Discord, der de også kan legges ut igjen.</p></div>`
+      : ""
+  }
   <div class="card"><h2>Ny oppgave</h2>
     <form method="post" action="/admin/do/task-new">${hidden(ctx, "/admin/oppgaver")}${taskFormFields(api)}
     <button>Lag oppgave</button>${api.taskChannelOf(ctx.settings) ? "" : ' <span class="hint">Tips: sett «Oppgavekanal» i innstillingene, så legges nye oppgaver ut der.</span>'}</form></div>
@@ -890,7 +914,7 @@ async function pageTaskEdit(ctx, id) {
       <span class="hint">Påmeldte får beskjed på DM hvis tittel, beskrivelse, frist eller bildekrav endres.</span></form></div>
   <div class="card"><h2>Slett oppgaven</h2>
     <form method="post" action="/admin/do/task-delete">${hidden(ctx, "/admin/oppgaver")}<input type="hidden" name="id" value="${esc(id)}">
-      <label class="check"><input type="checkbox" name="confirm" value="1" required> Ja, slett oppgaven. Påmeldte får beskjed.</label>
+      <label class="check"><input type="checkbox" name="confirm" value="1" required> Ja, slett oppgaven. Påmeldte får beskjed, og den flyttes til arkivet (kan legges ut igjen).</label>
       <button class="danger">Slett</button></form></div>`;
   return layout({ title: task.title, ctx, active: "/admin/oppgaver" }, body);
 }
@@ -957,6 +981,16 @@ async function actTaskEdit(ctx, form) {
     return true;
   });
   return fromResult(await cmd(ctx, "oppgave-rediger", [{ name: "oppgave", value: id }, ...opts]));
+}
+
+async function actTaskReopen(ctx, form) {
+  const id = form.get("id");
+  if (!/^[0-9a-f]{4,16}$/.test(id ?? "")) return { err: "Ugyldig oppgave." };
+  const frist = (form.get("frist") ?? "").trim();
+  const kl = (form.get("fristkl") ?? "").trim();
+  if (!frist && kl) return { err: "Velg en dato for fristen (eller fjern klokkeslettet)." };
+  const r = await ctx.api.webReopenTask(ctx.user, id, frist ? `${frist}${kl ? ` ${kl}` : ""}` : "");
+  return r.err ? r : { ok: r.ok };
 }
 
 async function actTaskDelete(ctx, form) {
@@ -1451,6 +1485,7 @@ const ACTIONS = {
   "task-new": actTaskNew,
   "task-edit": actTaskEdit,
   "task-delete": actTaskDelete,
+  "task-reopen": actTaskReopen,
   "tpl-new": actTplNew,
   "tpl-delete": actTplDelete,
   "tpl-edit": actTplEdit,

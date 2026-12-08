@@ -96,6 +96,8 @@ const DEFAULT_SETTINGS = {
   adminRoleId: process.env.ADMIN_ROLE_ID ?? null,
   leaderRoleId: process.env.LEADER_ROLE_ID ?? null,
   hubChannelId: null,
+  archiveChannelId: null, // utgåtte oppgaver legges her (bare admin/ledere). Ellers admin-kanalen
+  expireAtDeadline: 1, // lukk oppgaver når fristen går ut
   taskChannelId: null, // egen kanal for oppgaver (bare boten og ledere kan skrive). Ellers brukes hubChannelId
   meetingChannelId: null, // satt = alle møter legges ut her (også fra møtemaler)
   categoryId: null,
@@ -316,6 +318,16 @@ const SETTING_DEFS = {
     type: "id",
     kind: "role",
     label: "Discord-rolle: Voksen leder",
+  },
+  expireAtDeadline: {
+    type: "int",
+    min: 0,
+    max: 1,
+    label: "Lukk oppgaver når fristen går ut, og flytt dem til arkivet (1 = på)",
+  },
+  archiveChannelId: {
+    type: "id",
+    label: "Arkivkanal for utgåtte oppgaver (bare admin/ledere). Tom = admin-kanalen",
   },
   taskChannelId: {
     type: "id",
@@ -1238,6 +1250,7 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
       `✔️ Sjekket${doneBy.length ? ` av ${mentionList(doneBy)}` : ""}: ikke nødvendig denne gangen. Takk for at dere sjekket!`,
     );
   if (state === "deleted") lines.push("", "🗑️ Oppgaven er fjernet.");
+  if (state === "expired") lines.push("", "⏰ Fristen gikk ut, og oppgaven er lukket.");
   if (state === "moved")
     lines.push("", `➡️ Flyttet til <#${by}>. Meld deg på og ferdigmeld der.`);
   return {
@@ -1246,7 +1259,7 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
         title:
           state === "done" || state === "skipped"
             ? `${state === "done" ? "✅" : "✔️"} ${task.title}`
-            : state === "deleted"
+            : state === "deleted" || state === "expired"
               ? `~~${task.title}~~`
               : state === "moved"
                 ? `➡️ ${task.title}`
@@ -1308,6 +1321,209 @@ async function announceTask(task, settings, { ping = true } = {}) {
     console.warn("Kunne ikke legge ut oppgaven i #frivillig", err.message);
     return null;
   }
+}
+
+/* ---------- Frist ute: lukk og arkiver ----------
+ * Timesjobben lukker åpne oppgaver der fristen har gått ut (med klokkeslett, ellers ut dagen).
+ * Posten i oppgavekanalen slettes, og en kopi med «Legg ut igjen» legges i arkivkanalen.
+ * Oppgaver som er ferdigmeldt og venter på godkjenning, lukkes aldri.
+ */
+
+// Sletter oppgavens post i oppgavekanalen. Går ikke det, markeres den i stedet (state: "expired"/"deleted").
+async function removeTaskPost(task, fallbackState) {
+  if (!task?.announceChannelId || !task?.announceMessageId) return;
+  try {
+    await discord(`/channels/${task.announceChannelId}/messages/${task.announceMessageId}`, { method: "DELETE" });
+  } catch (err) {
+    if (err.status !== 404) await updateTaskAnnouncement(task, fallbackState).catch(() => {});
+  }
+}
+
+// Legger en kopi i arkivkanalen (eller admin-kanalen) og husker hvor den ligger
+async function archiveTask(task, signedIds, settings, state, by) {
+  const archive = settings.archiveChannelId || settings.adminChannelId;
+  if (!archive) return null;
+  try {
+    const msg = await postToChannel(archive, archivePayload(task, signedIds, state, by));
+    await db
+      .send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: taskKey(task.id),
+          UpdateExpression: "SET archiveChannelId = :c, archiveMessageId = :m, expiredSignups = :s",
+          ExpressionAttributeValues: { ":c": msg.channel_id, ":m": msg.id, ":s": signedIds },
+        }),
+      )
+      .catch(() => {});
+    return msg;
+  } catch (err) {
+    console.warn("Kunne ikke arkivere oppgaven", err.message);
+    return null;
+  }
+}
+
+const deadlineMs = (t) => Date.parse(osloLocalToIso(t.deadline, t.deadlineTime ?? "23:59")) + 60000;
+
+async function runDeadlineExpiry() {
+  const settings = await loadSettings();
+  if (settings.expireAtDeadline === 0) return { off: true };
+  const open = await queryAll({
+    IndexName: "GSI1",
+    KeyConditionExpression: "GSI1PK = :p",
+    ExpressionAttributeValues: { ":p": "TASKSTATUS#open" },
+  });
+  const due = open.filter((t) => t.deadline && !t.claimedBy && Date.now() > deadlineMs(t));
+  let closed = 0;
+  for (const t of due) if (await expireTask(t, settings)) closed++;
+  return { closed };
+}
+
+function archivePayload(task, signedIds, state = "expired", by) {
+  const fields = [
+    { name: "Poeng", value: `${task.points} (${SIZES[task.size] ?? task.size})`, inline: true },
+    { name: "Frist", value: fmtDeadline(task) || "–", inline: true },
+    { name: "Lagt ut", value: fmtDate(String(task.createdAt).slice(0, 10)), inline: true },
+    {
+      name: signedIds.length ? `Var påmeldt (${signedIds.length})` : "Påmeldt",
+      value: signedIds.length ? signedIds.map((u) => `<@${u}>`).join(", ").slice(0, 1000) : "Ingen meldte seg på.",
+      inline: false,
+    },
+  ];
+  return {
+    content:
+      state === "reopened"
+        ? `🔁 Lagt ut igjen av <@${by}>.`
+        : state === "deleted"
+          ? `🗑️ **${task.title}** ble slettet av <@${by}>.`
+          : `⏰ Fristen gikk ut for **${task.title}**, og oppgaven er lukket.`,
+    embeds: [
+      {
+        title: task.title,
+        description: task.description || undefined,
+        color: state === "reopened" ? 0x57f287 : state === "deleted" ? 0xed4245 : 0x99aab5,
+        fields,
+        footer: { text: task.templateId ? "Gjentakende oppgave" : "Enkeltoppgave" },
+      },
+    ],
+    components:
+      state === "reopened"
+        ? []
+        : [{ type: 1, components: [button(1, "🔁 Legg ut igjen", `arch_reopen:${task.id}`)] }],
+    allowed_mentions: { parse: [] },
+  };
+}
+
+async function expireTask(task, settings) {
+  let closed;
+  try {
+    const r = await db.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: taskKey(task.id),
+        UpdateExpression: "SET #st = :ex, expiredAt = :ts REMOVE GSI1PK, GSI1SK",
+        ConditionExpression: "#st = :open AND attribute_not_exists(claimedBy)",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":ex": "expired", ":open": "open", ":ts": now() },
+        ReturnValues: "ALL_NEW",
+      }),
+    );
+    closed = r.Attributes;
+  } catch (err) {
+    if (err.name === "ConditionalCheckFailedException") return false;
+    throw err;
+  }
+
+  // Avslutt påmeldinger. Uteblivelse teller (hvis slått på), og de påmeldte får en vennlig DM.
+  const signups = (
+    await queryAll({
+      KeyConditionExpression: "PK = :p AND begins_with(SK, :s)",
+      ExpressionAttributeValues: { ":p": `TASK#${task.id}`, ":s": "SIGNUP#" },
+    })
+  ).filter((x) => ["active", "waitlist"].includes(x.status));
+  const signedIds = signups
+    .sort((a, b) => (a.signedUpAt ?? "").localeCompare(b.signedUpAt ?? ""))
+    .map((x) => x.userId);
+  const countNoShows =
+    settings.noShowLimit > 0 &&
+    settings.noShowEnabledAt &&
+    task.deadline >=
+      new Date(settings.noShowEnabledAt).toLocaleDateString("sv-SE", { timeZone: "Europe/Oslo" });
+  for (const su of signups) {
+    const r = await transact([
+      signupUpdate(task.id, su.userId, [su.status], "cancelled", { cancelledReason: "deadline" }),
+    ]).catch(() => ({ ok: false }));
+    if (!r.ok) continue;
+    if (countNoShows && su.status === "active" && !su.noShowAt)
+      await recordNoShow(su.userId, `TASK${task.id}`, `oppgaven «${task.title}»`, settings).catch((e) =>
+        console.warn("Uteblivelse feilet", e.message),
+      );
+    await tryDM(su.userId, {
+      content:
+        `⏰ Fristen for **${task.title}** gikk ut (${fmtDeadline(task)}), så oppgaven er lukket og påmeldingen din avsluttet.\n` +
+        "Ingen fare! Rekker du ikke en oppgave neste gang, trykk «Slipp» i `/mine-oppgaver` 💙",
+    });
+  }
+
+  // Fjern posten fra oppgavekanalen, og legg en kopi med «Legg ut igjen» i arkivet
+  await removeTaskPost(closed ?? task, "expired");
+  await archiveTask(task, signedIds, settings, "expired");
+  console.log("Oppgave lukket (frist ute):", task.id, task.title);
+  return true;
+}
+
+// Legg en utgått oppgave ut igjen, med ny frist (eller uten). Brukes av knappen i arkivet og nettsiden.
+async function reopenTask(taskId, due, userId) {
+  const task = await getTask(taskId);
+  if (!task || !["expired", "deleted"].includes(task.status))
+    return { err: "Oppgaven er ikke lukket lenger (kanskje lagt ut igjen allerede)." };
+  const names = { "#st": "status" };
+  const values = {
+    ":open": "open",
+    ":ex": "expired",
+    ":del": "deleted",
+    ":g": "TASKSTATUS#open",
+    ":sk": due?.date ? deadlineSortKey(due.date, due.time) : now(),
+    ":z": 0,
+    ":by": userId,
+    ":ts": now(),
+  };
+  const sets = ["#st = :open", "GSI1PK = :g", "GSI1SK = :sk", "filledSlots = :z", "reopenedBy = :by", "reopenedAt = :ts"];
+  const removes = ["expiredAt", "deletedAt", "deletedBy", "alertedAt", "announceChannelId", "announceMessageId", "claimedBy", "claimedWith"];
+  if (due?.date) {
+    sets.push("deadline = :d");
+    values[":d"] = due.date;
+    if (due.time) {
+      sets.push("deadlineTime = :dt");
+      values[":dt"] = due.time;
+    } else removes.push("deadlineTime");
+  } else removes.push("deadline", "deadlineTime");
+  try {
+    await db.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: taskKey(taskId),
+        UpdateExpression: `SET ${sets.join(", ")} REMOVE ${removes.join(", ")}`,
+        ConditionExpression: "#st IN (:ex, :del)",
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      }),
+    );
+  } catch (err) {
+    if (err.name === "ConditionalCheckFailedException") return { err: "Oppgaven er allerede lagt ut igjen." };
+    throw err;
+  }
+  const fresh = await getTask(taskId);
+  const posted = await announceTask(fresh);
+  if (task.archiveChannelId && task.archiveMessageId)
+    await discord(`/channels/${task.archiveChannelId}/messages/${task.archiveMessageId}`, {
+      method: "PATCH",
+      body: archivePayload({ ...task, ...fresh }, task.expiredSignups ?? [], "reopened", userId),
+    }).catch(() => {});
+  return {
+    ok:
+      `🔁 **${task.title}** er lagt ut igjen${fresh.deadline ? ` med frist ${fmtDeadline(fresh)}` : " uten frist"}.` +
+      (posted ? ` Se <#${posted}>.` : ""),
+  };
 }
 
 // Flytter åpne oppgaver til oppgavekanalen: legger dem ut der (uten å nevne Frivillig-rollen)
@@ -2299,18 +2515,20 @@ async function runJob(job, event = {}) {
         console.error("Kunne ikke sende utsatte meldinger:", e);
         return { error: e.message };
       });
-      const [checkins, reminders, presence] = await Promise.allSettled([
+      const [checkins, reminders, presence, expiry] = await Promise.allSettled([
         runCheckins(),
         runMeetingReminders(),
         runPresenceAutoOut(),
+        runDeadlineExpiry(),
       ]);
-      for (const r of [checkins, reminders, presence])
+      for (const r of [checkins, reminders, presence, expiry])
         if (r.status === "rejected") console.error("Timesjobb feilet:", r.reason);
       return {
         flushed,
         checkins: checkins.value ?? String(checkins.reason),
         reminders: reminders.value ?? String(reminders.reason),
         presence: presence.value ?? String(presence.reason),
+        expiry: expiry.value ?? String(expiry.reason),
       };
     }
     case "nightly":
@@ -2481,13 +2699,19 @@ async function cmdOppgaveSlett(i, opts, userId) {
     throw err;
   }
 
-  await updateTaskAnnouncement(task, "deleted");
-
   // Avslutt påmeldinger og gi beskjed (best effort)
   const signups = await queryAll({
     KeyConditionExpression: "PK = :p AND begins_with(SK, :s)",
     ExpressionAttributeValues: { ":p": `TASK#${taskId}`, ":s": "SIGNUP#" },
   });
+  const signedIds = signups
+    .filter((x) => INDEXED_STATUSES.has(x.status))
+    .sort((a, b) => (a.signedUpAt ?? "").localeCompare(b.signedUpAt ?? ""))
+    .map((x) => x.userId);
+
+  // Fjern posten fra oppgavekanalen, og legg en kopi med «Legg ut igjen» i arkivet
+  await removeTaskPost(task, "deleted");
+  const archived = await archiveTask(task, signedIds, await loadSettings(), "deleted", userId);
   let notified = 0;
   for (const s of signups.filter((x) => INDEXED_STATUSES.has(x.status))) {
     await db
@@ -2505,7 +2729,9 @@ async function cmdOppgaveSlett(i, opts, userId) {
       notified++;
   }
   return ephemeral(
-    `🗑️ Fjernet **${task.title}**. ${signups.length ? `${notified} påmeldte fikk beskjed på DM.` : ""}`,
+    `🗑️ Fjernet **${task.title}**.` +
+      (archived ? ` Den ligger i <#${archived.channel_id}>, der du kan legge den ut igjen.` : "") +
+      (signedIds.length ? ` ${notified} påmeldte fikk beskjed på DM.` : ""),
   );
 }
 
@@ -2959,6 +3185,22 @@ async function handleComponent(i) {
     case "help":
       return message(helpPayload(i, await loadSettings()));
 
+    case "arch_reopen": {
+      if (!canManage(i)) return ephemeral(NO_ACCESS);
+      const t = await getTask(taskId);
+      if (!t || !["expired", "deleted"].includes(t.status)) return ephemeral("Oppgaven er allerede lagt ut igjen.");
+      return json({
+        type: 9,
+        data: {
+          custom_id: `arch_reopen_modal:${taskId}`,
+          title: "Legg ut igjen",
+          components: [
+            textInputRow("deadline", "Ny frist (ÅÅÅÅ-MM-DD TT:MM, tom = ingen)", { max_length: 20 }),
+          ],
+        },
+      });
+    }
+
     case "pres_in":
       return presenceCheckIn(i);
 
@@ -2999,6 +3241,19 @@ async function handleModal(i) {
   if (action === "idea_use_modal") return ideaUse(i, taskId);
   if (action === "sg_ok_modal") return suggestionApprove(i, taskId);
   if (action === "sg_no_modal") return suggestionReject(i, taskId);
+  if (action === "arch_reopen_modal") {
+    if (!canManage(i)) return ephemeral(NO_ACCESS);
+    const raw = modalValue(i, "deadline");
+    let due = null;
+    if (raw) {
+      due = parseDeadline(raw);
+      if (due.error) return ephemeral(`${due.error} Trykk «Legg ut igjen» og prøv på nytt.`);
+    }
+    const r = await reopenTask(taskId, due, userOf(i).id);
+    if (r.err) return ephemeral(r.err);
+    const fresh = await getTask(taskId);
+    return updateMessage(archivePayload(fresh, fresh.expiredSignups ?? [], "reopened", userOf(i).id));
+  }
   if (action === "fin_note") {
     // Kommentar fra Ferdig-knappen (targetId = "skip" for «Ikke nødvendig»)
     const note = i.data.components?.[0]?.components?.[0]?.value ?? "";
@@ -3218,7 +3473,8 @@ async function expireIfUntouched(taskId) {
         ReturnValues: "ALL_NEW",
       }),
     );
-    await updateTaskAnnouncement(r.Attributes, "deleted");
+    // Erstattes av neste periodes oppgave: fjern den gamle posten (ingen grunn til å arkivere)
+    await removeTaskPost(r.Attributes, "deleted");
   } catch (err) {
     if (err.name !== "ConditionalCheckFailedException") throw err;
   }
@@ -6862,6 +7118,13 @@ const SETUP_CHANNELS = [
       "For frivillige: /oppgaver, /mine-oppgaver og /poeng. Ukesoppsummeringen kommer også her.",
   },
   {
+    keys: ["archiveChannelId"],
+    name: "oppgave-arkiv",
+    access: "staff",
+    topic:
+      "Oppgaver der fristen gikk ut. Trykk «Legg ut igjen» for å gi en ny frist. Bare admin og ledere ser denne kanalen.",
+  },
+  {
     keys: ["taskChannelId"],
     name: "oppgaver",
     access: "readonly",
@@ -7594,6 +7857,7 @@ function helpPayload(i, settings) {
     "• 📸 Står det «krever bilde»? Bruk `/ferdig` og legg ved et bilde av oppgaven (aldri av personer)",
     "• 💬 Står det «krever kommentar»? Skriv kort hva du gjorde når du trykker Ferdig. Du kan alltid legge til en kommentar med `/ferdig kommentar:`",
     "• ✔️ Noen oppgaver har «Ikke nødvendig». Trengtes den ikke (f.eks. søpla var nesten tom)? Trykk den, så får du litt poeng for å sjekke",
+    ...(s.expireAtDeadline !== 0 ? ["• ⏰ Når fristen går ut, lukkes oppgaven. Rekker du det ikke? Slipp den i `/mine-oppgaver`"] : []),
     `• Etter ${s.checkinDays} dager spør jeg hvordan det går. Kan du ikke likevel? Slipp den i \`/mine-oppgaver\`. Helt greit, ingen straff!`,
     "",
     "📅 **Møter**",
@@ -8640,6 +8904,24 @@ async function webRemovePresence(user, uid) {
   return { ok: `🗑️ Innsjekken til <@${uid}> er fjernet uten å lagre besøket.` };
 }
 
+async function webExpiredTasks(days = 60) {
+  const fromIso = new Date(Date.now() - days * 86400000).toISOString();
+  return (await scanEntity("TASK"))
+    .map((t) => ({ ...t, closedAt: t.status === "deleted" ? t.deletedAt : t.expiredAt }))
+    .filter((t) => ["expired", "deleted"].includes(t.status) && t.closedAt && t.closedAt >= fromIso)
+    .sort((a, b) => b.closedAt.localeCompare(a.closedAt));
+}
+
+async function webReopenTask(user, taskId, raw) {
+  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
+  let due = null;
+  if (String(raw ?? "").trim()) {
+    due = parseDeadline(raw);
+    if (due.error) return { err: due.error };
+  }
+  return reopenTask(taskId, due, user.id);
+}
+
 async function webCheckOut(uid) {
   const done = await checkOutUser(uid);
   if (done) await refreshPresenceBoard().catch(() => {});
@@ -8668,6 +8950,8 @@ const webApi = {
   webNames,
   webDeleteUser,
   webCheckOut,
+  webExpiredTasks,
+  webReopenTask,
   webEditVisit,
   webDeleteVisit,
   webRemovePresence,
@@ -8772,6 +9056,7 @@ export const _test = {
   fmtDeadline,
   setupOverwrites,
   taskChannelOf,
+  runDeadlineExpiry,
   relocateOpenTasks,
   DEFAULT_SETTINGS,
 };
