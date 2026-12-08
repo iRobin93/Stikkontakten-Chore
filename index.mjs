@@ -1551,7 +1551,7 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
           : "Noe skjedde samtidig. Prøv igjen om litt 🙂",
     );
 
-  if (trust) return finishTrusted(task, userId, settings, photoUrl);
+  if (trust) return finishTrusted(task, userId, settings, photoUrl, attachment);
   await withTimeout(refreshTaskAnnouncement(taskId), 1000);
 
   try {
@@ -1610,6 +1610,7 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
       .catch((e) =>
         console.warn("Kunne ikke lagre admin-melding-ID", e.message),
       );
+    await keepPhoto(msg, photoUrl, attachment, settings, { taskId, userId });
   } catch (err) {
     console.error("Kunne ikke poste til admin-kanalen", err);
     // Rull tilbake slik at den frivillige kan prøve igjen
@@ -1644,7 +1645,7 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
 
 // Tillitsbasert modus: ferdigmeldingen godkjennes med en gang, og admin-kanalen får bare en logglinje.
 // Bildet publiseres ikke automatisk i bildekanalen, siden ingen voksen har sett det (personvern).
-async function finishTrusted(task, userId, settings, photoUrl) {
+async function finishTrusted(task, userId, settings, photoUrl, attachment) {
   const r = await approveCompletion(task.id, userId, "tillit");
   if (!r.ok) return ephemeral("Noe skjedde samtidig. Prøv igjen om litt 🙂");
 
@@ -1652,7 +1653,8 @@ async function finishTrusted(task, userId, settings, photoUrl) {
 
   if (settings.adminChannelId) {
     await withTimeout(
-      postToChannel(settings.adminChannelId, {
+      (async () => {
+        const msg = await postToChannel(settings.adminChannelId, {
         content:
           (r.kind === "skip"
             ? `🔍 <@${userId}> sjekket **${task.title}**: ikke nødvendig. Fikk ${r.award.delta} poeng${awardNote(r.award)}${helperText(r)} (tillitsbasert, ingen godkjenning).\n`
@@ -1662,8 +1664,20 @@ async function finishTrusted(task, userId, settings, photoUrl) {
         embeds: photoUrl
           ? [{ title: task.title, color: 0x57f287, image: { url: photoUrl } }]
           : [],
-      }).catch((e) => console.warn("Kunne ikke logge i admin-kanalen", e.message)),
-      1200,
+        });
+        await db
+          .send(
+            new UpdateCommand({
+              TableName: TABLE,
+              Key: completionKey(task.id, userId),
+              UpdateExpression: "SET adminChannelId = :c, adminMessageId = :m",
+              ExpressionAttributeValues: { ":c": msg.channel_id, ":m": msg.id },
+            }),
+          )
+          .catch(() => {});
+        await keepPhoto(msg, photoUrl, attachment, settings, { taskId: task.id, userId });
+      })().catch((e) => console.warn("Kunne ikke logge i admin-kanalen", e.message)),
+      2000,
     );
   }
 
@@ -1790,6 +1804,9 @@ async function approveCompletion(taskId, userId, reviewerId) {
     helperAwards: helpers.map((h, k) => ({ userId: h, award: awards[k + 1] })),
     others,
     photoUrl: completion.photoUrl,
+    photoMessage: completion.adminMessageId
+      ? { channelId: completion.adminChannelId, messageId: completion.adminMessageId }
+      : undefined,
     photoMeta: {
       width: completion.photoWidth,
       height: completion.photoHeight,
@@ -2153,6 +2170,11 @@ async function runJob(job, event = {}) {
       return runMonthly();
     case "approve":
       return runApproveJob(event);
+    case "keepPhoto":
+      return runKeepPhoto(event).catch((err) => {
+        console.error("Kunne ikke ta vare på bildet:", err);
+        return { error: err.message };
+      });
     case "deleteUser":
       return runDeleteUser(event);
     case "afterApproval":
@@ -2496,6 +2518,7 @@ const COMMANDS = {
   "ny-gjest": cmdNyGjest,
   leaderboard: cmdLeaderboard,
   pause: cmdPause,
+  hjelp: cmdHjelp,
   "slett-bruker": cmdSlettBruker,
 };
 
@@ -2659,13 +2682,13 @@ async function handleComponent(i) {
         reviewerId: user.id,
         appId: i.application_id,
         token: i.token,
-        embeds: i.message?.embeds ?? [],
+        embeds: keptEmbeds(i.message),
         components: i.message?.components ?? [],
       });
       if (started) return json({ type: 6 });
       // Reserve: bakgrunnsjobb kunne ikke startes, gjør det her
       return updateMessage(
-        await approveAndRender(taskId, targetId, user.id, i.message?.embeds ?? []),
+        await approveAndRender(taskId, targetId, user.id, keptEmbeds(i.message)),
       );
     }
 
@@ -2748,6 +2771,9 @@ async function handleComponent(i) {
       return updateMessage({ content: "⏳ Sletter … Denne meldingen oppdateres når jeg er ferdig.", components: [] });
     }
 
+    case "help":
+      return message(helpPayload(i, await loadSettings()));
+
     case "join_vol":
       return joinVolunteer(i);
 
@@ -2806,7 +2832,7 @@ async function handleModal(i) {
     if (r.handled)
       return updateMessage({
         content: "✔️ Denne ferdigmeldingen er allerede behandlet.",
-        embeds: i.message?.embeds ?? [],
+        embeds: keptEmbeds(i.message),
         components: [],
       });
     return ephemeral(r.text);
@@ -2820,7 +2846,7 @@ async function handleModal(i) {
   });
   return updateMessage({
     content: `❌ Avslått av <@${user.id}>${comment ? `: ${comment}` : ""}`,
-    embeds: i.message?.embeds ?? [],
+    embeds: keptEmbeds(i.message),
     components: [],
   });
 }
@@ -4056,7 +4082,7 @@ async function suggestionApprove(i, sugId) {
   ].filter(Boolean);
   return updateMessage({
     content: `✅ Godkjent av <@${reviewer}> og publisert som oppgave (${SIZES[size]}, ${points} poeng${extras.length ? `, ${extras.join(", ")}` : ""})`,
-    embeds: i.message?.embeds ?? [],
+    embeds: keptEmbeds(i.message),
     components: [],
   });
 }
@@ -4095,7 +4121,7 @@ async function suggestionReject(i, sugId) {
   });
   return updateMessage({
     content: `❌ Avslått av <@${reviewer}>${comment ? `: ${comment}` : ""}`,
-    embeds: i.message?.embeds ?? [],
+    embeds: keptEmbeds(i.message),
     components: [],
   });
 }
@@ -4280,8 +4306,10 @@ async function syncLevel(userId) {
  * Fase 3: bilder til bildekanal
  * ============================================================ */
 
-async function publishPhoto(photoUrl, task, settings, meta = {}) {
-  const maxBytes = (settings.photoMaxMb ?? 9.5) * 1024 * 1024;
+// Laster ned et bilde fra Discord, skalert ned hvis det er større enn grensen.
+// Gir { buf, type, filename }.
+async function fetchPhoto(photoUrl, meta = {}, maxMb = 9.5) {
+  const maxBytes = (maxMb ?? 9.5) * 1024 * 1024;
 
   let url = photoUrl;
   try {
@@ -4325,14 +4353,18 @@ async function publishPhoto(photoUrl, task, settings, meta = {}) {
   }
   if (img.buf.length > maxBytes)
     throw new Error(
-      `Bildet er for stort, også etter nedskalering (over ${settings.photoMaxMb ?? 9.5} MB)`,
+      `Bildet er for stort, også etter nedskalering (over ${maxMb ?? 9.5} MB)`,
     );
   if (usedResized)
     console.log(
       `Bildet ble skalert ned til ${Math.round(img.buf.length / 1024)} KB`,
     );
+  return { ...img, filename: `oppgave.${img.type.split("/")[1] ?? "jpg"}` };
+}
 
-  const filename = `oppgave.${img.type.split("/")[1] ?? "jpg"}`;
+async function publishPhoto(photoUrl, task, settings, meta = {}) {
+  const img = await fetchPhoto(photoUrl, meta, settings.photoMaxMb);
+  const filename = img.filename;
   const form = new FormData();
   form.append(
     "payload_json",
@@ -4349,6 +4381,92 @@ async function publishPhoto(photoUrl, task, settings, meta = {}) {
     timeout: 30000,
   });
   return true;
+}
+
+// Embedene fra en melding, klare til å sendes på nytt. Peker bildet på et vedlegg på meldingen,
+// brukes attachment://filnavn i stedet for den signerte lenken, som ellers ville sluttet å virke.
+function keptEmbeds(message) {
+  const embeds = message?.embeds ?? [];
+  const files = message?.attachments ?? [];
+  if (!files.length) return embeds;
+  const bare = (u) => String(u ?? "").split("?")[0];
+  return embeds.map((e) => {
+    const f =
+      e.image?.url &&
+      files.find((a) => bare(a.url) === bare(e.image.url) || bare(e.image.url).includes(`/${a.id}/`));
+    return f ? { ...e, image: { url: `attachment://${f.filename}` } } : e;
+  });
+}
+
+/* ---------- Bilder blir liggende ----------
+ * Bildet fra /ferdig er et midlertidig vedlegg, og lenken slutter å virke etter omtrent et døgn.
+ * Derfor lastes det opp på nytt som et ekte vedlegg på meldingen i admin-kanalen. Da kan admin
+ * se det så lenge meldingen finnes, og boten henter en fersk lenke derfra når bildet skal brukes.
+ */
+
+// Bakgrunnsjobb: last opp bildet på nytt i admin-meldingen og bytt bildet i embeden
+async function runKeepPhoto(p) {
+  const img = await fetchPhoto(p.photoUrl, p.photoMeta, p.photoMaxMb);
+  const path = `/channels/${p.channelId}/messages/${p.messageId}`;
+  const msg = await discord(path); // les meldingen rett før, så vi ikke overskriver en godkjenning
+  const embeds = (msg.embeds ?? []).map((e, k) =>
+    k === 0 ? { ...e, image: { url: `attachment://${img.filename}` } } : e,
+  );
+  const form = new FormData();
+  form.append(
+    "payload_json",
+    JSON.stringify({
+      embeds,
+      attachments: [{ id: 0, filename: img.filename }],
+      allowed_mentions: { parse: [] },
+    }),
+  );
+  form.append("files[0]", new Blob([img.buf], { type: img.type }), img.filename);
+  await discord(path, { method: "PATCH", form, timeout: 30000 });
+  if (p.taskId && p.userId)
+    await db
+      .send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: completionKey(p.taskId, p.userId),
+          UpdateExpression: "SET photoKept = :t",
+          ExpressionAttributeValues: { ":t": true },
+        }),
+      )
+      .catch(() => {});
+  return { kept: true, bytes: img.buf.length };
+}
+
+// Starter jobben over. Feiler den, vises bildet fortsatt via den opprinnelige lenken (som før).
+async function keepPhoto(msg, photoUrl, attachment, settings, ids = {}) {
+  if (!photoUrl || !msg?.id) return false;
+  return dispatchAsync({
+    job: "keepPhoto",
+    channelId: msg.channel_id,
+    messageId: msg.id,
+    photoUrl,
+    photoMeta: {
+      width: attachment?.width,
+      height: attachment?.height,
+      size: attachment?.size,
+    },
+    photoMaxMb: settings.photoMaxMb,
+    ...ids,
+  });
+}
+
+// Fersk lenke til bildet som ligger på admin-meldingen (null hvis det ikke finnes)
+async function keptPhotoFrom(channelId, messageId) {
+  if (!channelId || !messageId) return null;
+  try {
+    const msg = await discord(`/channels/${channelId}/messages/${messageId}`);
+    const a = (msg.attachments ?? []).find((x) => x.content_type?.startsWith("image/")) ??
+      msg.attachments?.[0];
+    return a ? { url: a.url, meta: { width: a.width, height: a.height, size: a.size } } : null;
+  } catch (err) {
+    console.warn("Fant ikke admin-meldingen med bildet:", err.message);
+    return null;
+  }
 }
 
 // Starter en bakgrunnsjobb ved å kalle Lambdaen asynkront (svarer med en gang, jobben kjører for seg selv)
@@ -4400,6 +4518,7 @@ async function afterApproval(r, targetId, { dm = true, photo = true } = {}) {
         : `🎉 **${r.task.title}** er godkjent! Du fikk ${r.award.delta} poeng${awardNote(r.award)}. Takk for innsatsen!`
       : undefined,
     photoUrl: wantsPhoto ? r.photoUrl : undefined,
+    photoMessage: wantsPhoto ? r.photoMessage : undefined,
     photoMeta: r.photoMeta,
     photoMaxMb: settings.photoMaxMb,
     photoChannelId: settings.photoChannelId,
@@ -4454,11 +4573,13 @@ async function runAfterApproval(p) {
   ]);
   if (p.photoUrl && p.photoChannelId) {
     try {
+      // Bruk bildet som ligger på admin-meldingen (lenken der fornyes), ellers den opprinnelige
+      const kept = await keptPhotoFrom(p.photoMessage?.channelId, p.photoMessage?.messageId);
       await publishPhoto(
-        p.photoUrl,
+        kept?.url ?? p.photoUrl,
         { title: p.title },
         { photoChannelId: p.photoChannelId, photoMaxMb: p.photoMaxMb },
-        p.photoMeta,
+        kept?.meta ?? p.photoMeta,
       );
     } catch (err) {
       console.error("Kunne ikke publisere bilde:", err);
@@ -4685,7 +4806,7 @@ async function ideaUse(i, ideaId) {
   ]);
   return updateMessage({
     content: `✅ Tatt i bruk (godkjent av <@${reviewer}>). Avsender er belønnet.`,
-    embeds: i.message?.embeds ?? [],
+    embeds: keptEmbeds(i.message),
     components: [],
   });
 }
@@ -4715,7 +4836,7 @@ async function ideaArchive(i, ideaId) {
   }
   return updateMessage({
     content: `📁 Arkivert av <@${userOf(i).id}>`,
-    embeds: i.message?.embeds ?? [],
+    embeds: keptEmbeds(i.message),
     components: [],
   });
 }
@@ -5981,6 +6102,7 @@ function volunteerButtonPayload(roleId, customText) {
         type: 1,
         components: [
           button(3, "🙋 Bli frivillig", "join_vol"),
+          button(2, "❓ Hvordan funker det?", "help"),
           button(2, "Slutt som frivillig", "leave_vol"),
         ],
       },
@@ -6927,6 +7049,90 @@ async function runSetup(p) {
     await tryDM(p.userId, payload);
   }
   return { done: !fatal, updates };
+}
+
+/* ============================================================
+ * /hjelp: kort forklaring for frivillige (og admin-kommandoer for admin/ledere)
+ * Teksten følger innstillingene, så den aldri forklarer regler som er slått av.
+ * ============================================================ */
+
+function helpPayload(i, settings) {
+  const s = settings;
+  const isVol = isVolunteer(i, s);
+  const maxMult = fmtMult(Math.min(s.multiplierCap, 1 + s.streakMax));
+  const lines = [];
+  if (!isVol)
+    lines.push(
+      `🙋 **Først:** du må være frivillig for å ta oppgaver og få poeng. Trykk «Bli frivillig»${s.volunteerChannelId ? ` i <#${s.volunteerChannelId}>` : ""}.`,
+      "",
+    );
+  lines.push(
+    "📋 **Oppgaver**",
+    `• Se ledige oppgaver${s.hubChannelId ? ` i <#${s.hubChannelId}>` : ""} eller med \`/oppgaver\``,
+    "• Trykk «Meld meg på». Flere kan melde seg på samme oppgave",
+    "• Ferdig? Trykk «✅ Ferdig» eller bruk `/ferdig`",
+    "• Den som ferdigmelder først, får poengene. Gjorde dere den sammen? Velg hvem som var med, så deles poengene",
+    "• 📸 Står det «krever bilde»? Bruk `/ferdig` og legg ved et bilde av oppgaven (aldri av personer)",
+    "• ✔️ Noen oppgaver har «Ikke nødvendig». Trengtes den ikke (f.eks. søpla var nesten tom)? Trykk den, så får du litt poeng for å sjekke",
+    `• Etter ${s.checkinDays} dager spør jeg hvordan det går. Kan du ikke likevel? Slipp den i \`/mine-oppgaver\`. Helt greit, ingen straff!`,
+    "",
+    "📅 **Møter**",
+    "• Trykk «Meld meg på» på møtet, og «Jeg er her» når du kommer",
+    "• Kan du ikke? Trykk «Meld meg av» eller «Kan ikke komme»",
+    "",
+    "⭐ **Poeng og nivå**",
+    "• Se poengene dine med `/poeng`",
+    `• Gjør du noe hver uke, får du streak og ekstra poeng (opptil ×${maxMult})` +
+      (s.streakFreeSkips > 0
+        ? `. ${s.streakFreeSkips === 1 ? "Én uke" : `${s.streakFreeSkips} uker`} borte per kvartal teller ikke`
+        : ""),
+    "• Nivåer: Rekrutt → Veteran → Legende",
+  );
+  if (s.leaderboardEnabled === 1) lines.push("• `/leaderboard` viser månedens aktive");
+  lines.push(
+    "",
+    "💙 **Mer du kan gjøre**",
+    "• `/takk @person`: si takk til noen som hjalp deg (gir dem litt poeng)",
+    "• `/foreslå`: foreslå en ny oppgave (du kan foreslå poeng og om den trenger bilde)",
+    "• `/ide`: send en idé anonymt",
+    "• `/ny-gjest`: tok du med en ny besøkende? Si fra!",
+  );
+  const rules = [];
+  if (s.noShowLimit > 0)
+    rules.push(
+      `⏸️ Husk å melde deg av hvis du ikke kan. ${s.noShowLimit} ganger uten beskjed gir ${s.noShowPauseDays} dagers pause fra påmelding.`,
+    );
+  if (s.quietStart !== s.quietEnd)
+    rules.push(`🔕 Jeg sender ikke meldinger mellom kl. ${s.quietStart} og ${s.quietEnd}.`);
+  if (rules.length) lines.push("", ...rules);
+  lines.push("", "Lurer du på noe? Spør en voksen leder 🙂");
+
+  const embeds = [
+    {
+      title: "👋 Hei! Slik funker frivillig-boten",
+      description: lines.join("\n").slice(0, 4000),
+      color: 0x5865f2,
+    },
+  ];
+  if (canManage(i))
+    embeds.push({
+      title: "🛠️ For admin og ledere",
+      description: [
+        "• Oppgaver: `/oppgave-ny`, `/oppgave-rediger`, `/oppgave-slett`",
+        "• Gjentakende: `/mal-ny`, `/mal-liste`, `/mal-slett`",
+        "• Møter: `/møte`, `/møtemal-ny`, `/møtemal-liste`, `/møtemal-rediger`, `/møtemal-slett`",
+        "• Poeng: `/poeng-juster`, `/logg`, `/pause`",
+        "• Oppsett: `/oppsett`, `/innstillinger`, `/frivillig-knapp`, `/frivillig-synk`",
+        "• Data: `/eksport`, `/slett-bruker`",
+        "Godkjenninger, forslag, ideer og gjester kommer i admin-kanalen med knapper. Mer i SETUP.md.",
+      ].join("\n"),
+      color: 0xe67e22,
+    });
+  return { flags: 64, embeds, allowed_mentions: { parse: [] } };
+}
+
+async function cmdHjelp(i) {
+  return message(helpPayload(i, await loadSettings()));
 }
 
 /* ============================================================

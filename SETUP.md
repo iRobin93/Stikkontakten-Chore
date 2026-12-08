@@ -495,3 +495,23 @@ Admin ser forslagene i admin-kanalen. Når admin trykker **Godkjenn og publiser*
 - Slår du det på med `/oppgave-rediger`, får påmeldte beskjed på DM.
 
 Kjør «Register Discord commands» (skjer automatisk ved push av `register.mjs`) så de nye valgene dukker opp.
+
+## Fase 24: `/hjelp`, og bilder som blir liggende
+
+**`/hjelp`** (alle)
+
+- Kort, vennlig forklaring av oppgaver, møter, poeng og de andre kommandoene. Bare den som spør, ser den.
+- Teksten følger innstillingene: pause-regelen vises bare når `noShowLimit` er på, stille timer bare når de er på, frie hopp og toppliste bare når de er slått på, og antall dager før innsjekk og maks multiplikator hentes fra innstillingene.
+- Er personen ikke frivillig ennå, står det først hvordan man blir det.
+- Admin og ledere får i tillegg en liste over admin-kommandoene.
+- «Bli frivillig»-meldingen har fått knappen **❓ Hvordan funker det?**, som viser det samme. Meldinger som allerede er lagt ut, får knappen først når du legger dem ut på nytt (`/frivillig-knapp` eller `/oppsett knapp:True`).
+
+**Bilder blir liggende**
+
+- Bildet fra `/ferdig` er et midlertidig vedlegg hos Discord, og lenken slutter å virke etter omtrent et døgn. Ble en ferdigmelding liggende over en helg, så admin et ødelagt bilde.
+- Nå lastes bildet opp på nytt som et ekte vedlegg på ferdigmeldingen i admin-kanalen, rett etter at den er sendt inn. Det skjer i bakgrunnen, så den frivillige får svar med en gang. Bildet blir da liggende så lenge meldingen finnes, også etter godkjenning.
+- Bildet til `#før-og-etter` hentes fra admin-meldingen, så det virker selv om godkjenningen kommer flere dager senere.
+- Gjelder også tillitsbasert modus (logglinjen i admin-kanalen).
+- Store bilder skaleres ned etter innstillingen «Bilde: maks størrelse i MB», som før.
+- Krever `lambda:InvokeFunction` (se IAM) og at boten har *Attach Files* i admin-kanalen (`/oppsett` gir det). Mangler noe, vises bildet som før via den midlertidige lenken.
+- Gjelder ferdigmeldinger sendt inn etter denne oppdateringen.

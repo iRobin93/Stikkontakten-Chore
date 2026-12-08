@@ -37,6 +37,7 @@ const commands = [
     ],
   },
   { name: "poeng", description: "Se dine poeng" },
+  { name: "hjelp", description: "Slik funker boten: oppgaver, møter og poeng" },
   {
     name: "foreslå",
     description: "Foreslå en ny oppgave",
