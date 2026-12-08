@@ -44,6 +44,7 @@ const fmtDateTime = (iso) =>
         minute: "2-digit",
       })
     : "";
+const osloDate = (iso) => (iso ? new Date(iso).toLocaleDateString("sv-SE", { timeZone: TZ }) : "");
 const fmtClock = (iso) =>
   iso ? new Date(iso).toLocaleTimeString("nb-NO", { timeZone: TZ, hour: "2-digit", minute: "2-digit" }) : "";
 const fmtDay = (iso) =>
@@ -94,7 +95,7 @@ const redirect = (location, cookies = []) => ({
 });
 
 // Bare egne sider som mål for omdirigering (ingen åpen redirect)
-const safeBack = (p) => (/^\/admin(\/[\w\-/]*)?$/.test(p ?? "") ? p : "/admin");
+const safeBack = (p) => (/^\/admin(\/[\w\-/]*)?(\?[\w=&-]*)?$/.test(p ?? "") ? p : "/admin");
 
 function parseRequest(event) {
   const headers = Object.fromEntries(
@@ -649,7 +650,7 @@ async function pagePresence(ctx) {
   const { api, req } = ctx;
   const days = [7, 30, 90].includes(Number(req.query.get("dager"))) ? Number(req.query.get("dager")) : 30;
   const [present, visits] = await Promise.all([api.presentNow(), api.webVisits(days)]);
-  const names = await namesFor(ctx, [...present.map((p) => p.userId), ...visits.map((v) => v.userId)]);
+  const names = await namesFor(ctx, [...present.map((p) => p.userId), ...visits.flatMap((v) => [v.userId, v.editedBy])]);
   const totals = new Map();
   for (const v of visits) {
     const t = totals.get(v.userId) ?? { min: 0, n: 0 };
@@ -667,7 +668,11 @@ async function pagePresence(ctx) {
             .map(
               (p) => `<tr><td>${nameOf(names, p.userId)}</td><td>${esc(fmtDateTime(p.checkedInAt))}</td>
               <td>${esc(fmtMinutes((Date.now() - Date.parse(p.checkedInAt)) / 60000))}</td>
-              <td><form class="inline" method="post" action="/admin/do/presence-out">${hidden(ctx, "/admin/tilstede")}<input type="hidden" name="uid" value="${esc(p.userId)}"><button class="sec">Sjekk ut</button></form></td></tr>`,
+              <td><form class="inline" method="post" action="/admin/do/presence-out">${hidden(ctx, "/admin/tilstede")}<input type="hidden" name="uid" value="${esc(p.userId)}"><button class="sec">Sjekk ut</button></form>
+                <details style="display:inline-block;margin-left:8px"><summary>Fjern</summary>
+                  <form method="post" action="/admin/do/presence-remove">${hidden(ctx, "/admin/tilstede")}<input type="hidden" name="uid" value="${esc(p.userId)}">
+                    <p class="small">Fjerner innsjekken uten å lagre et besøk (f.eks. sjekket inn ved en feil).</p>
+                    <button class="danger">Fjern innsjekken</button></form></details></td></tr>`,
             )
             .join("")}</table>`
         : `<p class="muted">Ingen er sjekket inn.</p>`
@@ -686,16 +691,56 @@ async function pagePresence(ctx) {
   <div class="card"><h2>Alle besøk</h2>
     ${
       visits.length
-        ? `<div class="scroll"><table><tr><th>Dag</th><th>Hvem</th><th>Inn</th><th>Ut</th><th>Tid</th></tr>${visits
+        ? `<div class="scroll"><table><tr><th>Dag</th><th>Hvem</th><th>Inn</th><th>Ut</th><th>Tid</th><th></th></tr>${visits
             .slice(0, 300)
-            .map(
-              (v) => `<tr><td>${esc(fmtDay(v.checkedInAt))}</td><td>${nameOf(names, v.userId)}</td><td>${esc(fmtClock(v.checkedInAt))}</td>
-              <td>${esc(fmtClock(v.checkedOutAt))}${v.auto ? ' <span class="tag warn">automatisk</span>' : ""}</td><td>${esc(fmtMinutes(v.minutes ?? 0))}</td></tr>`,
-            )
+            .map((v) => {
+              const back = `/admin/tilstede${days !== 30 ? `?dager=${days}` : ""}`;
+              const ids = `<input type="hidden" name="uid" value="${esc(v.userId)}"><input type="hidden" name="at" value="${esc(v.checkedInAt)}">`;
+              return `<tr><td>${esc(fmtDay(v.checkedInAt))}</td><td>${nameOf(names, v.userId)}</td><td>${esc(fmtClock(v.checkedInAt))}</td>
+              <td>${esc(fmtClock(v.checkedOutAt))}${v.auto ? ' <span class="tag warn">automatisk</span>' : ""}${v.editedBy ? ` <span class="tag" title="Rettet ${esc(fmtDateTime(v.editedAt))}">rettet av ${nameOf(names, v.editedBy)}</span>` : ""}</td>
+              <td>${esc(fmtMinutes(v.minutes ?? 0))}</td>
+              <td><details><summary>Rediger</summary>
+                <form method="post" action="/admin/do/visit-edit">${hidden(ctx, back)}${ids}
+                  <div class="row"><label>Dato<input type="date" name="dato" required value="${esc(osloDate(v.checkedInAt))}"></label>
+                    <label>Inn<input type="time" name="inn" required value="${esc(fmtClock(v.checkedInAt))}"></label>
+                    <label>Ut<input type="time" name="ut" required value="${esc(fmtClock(v.checkedOutAt))}"></label></div>
+                  <p class="hint">Er ut-tiden før inn-tiden, regnes den som etter midnatt.</p>
+                  <button>Lagre</button></form>
+                <form method="post" action="/admin/do/visit-delete" style="margin-top:10px">${hidden(ctx, back)}${ids}
+                  <label class="check small"><input type="checkbox" name="confirm" value="1" required> Ja, slett besøket</label>
+                  <button class="danger">Slett</button></form></details></td></tr>`;
+            })
             .join("")}</table></div>`
         : `<p class="muted">Ingen besøk i perioden.</p>`
     }</div>`;
   return layout({ title: "Tilstede", ctx, active: "/admin/tilstede" }, body);
+}
+
+const validIso = (v) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(v ?? "");
+
+async function actVisitEdit(ctx, form) {
+  const uid = form.get("uid");
+  const at = form.get("at");
+  if (!/^\d{5,25}$/.test(uid ?? "") || !validIso(at)) return { err: "Ugyldig besøk." };
+  return ctx.api.webEditVisit(ctx.user, uid, at, {
+    date: form.get("dato"),
+    inTime: form.get("inn"),
+    outTime: form.get("ut"),
+  });
+}
+
+async function actVisitDelete(ctx, form) {
+  const uid = form.get("uid");
+  const at = form.get("at");
+  if (!/^\d{5,25}$/.test(uid ?? "") || !validIso(at)) return { err: "Ugyldig besøk." };
+  if (form.get("confirm") !== "1") return { err: "Kryss av for å bekrefte." };
+  return ctx.api.webDeleteVisit(ctx.user, uid, at);
+}
+
+async function actPresenceRemove(ctx, form) {
+  const uid = form.get("uid");
+  if (!/^\d{5,25}$/.test(uid ?? "")) return { err: "Ugyldig bruker." };
+  return ctx.api.webRemovePresence(ctx.user, uid);
 }
 
 async function actPresenceOut(ctx, form) {
@@ -1372,6 +1417,9 @@ const componentAction = (kind, prefix) => async (ctx, form) => {
 const ACTIONS = {
   "settings-save": actSettingsSave,
   "presence-out": actPresenceOut,
+  "presence-remove": actPresenceRemove,
+  "visit-edit": actVisitEdit,
+  "visit-delete": actVisitDelete,
   "task-new": actTaskNew,
   "task-edit": actTaskEdit,
   "task-delete": actTaskDelete,

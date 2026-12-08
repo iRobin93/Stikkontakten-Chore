@@ -663,3 +663,14 @@ Mangler noe, viser siden hvilke variabler som mangler. Ingen nye IAM-rettigheter
 - `/foreslå` har ikke fått dette valget (godkjenningsskjemaet i Discord er fullt). Rediger oppgaven etter godkjenning hvis den skal kreve kommentar.
 
 Kjør «Register Discord commands» (skjer automatisk ved push av `register.mjs`) så de nye valgene dukker opp.
+
+## Fase 32: rette innsjekk på huset
+
+På nettsiden under **Tilstede**:
+
+- **Rediger et besøk:** trykk «Rediger» på et besøk og endre dato, inn og ut. Er ut-tiden før inn-tiden, regnes den som etter midnatt (f.eks. 22:00–01:30). Et besøk kan vare maks 24 timer og kan ikke starte i fremtiden.
+- **Slett et besøk:** under «Rediger», kryss av og trykk «Slett». Bruk det for innsjekk som var en feil.
+- **Fjern en innsjekk som pågår:** «Fjern» ved siden av «Sjekk ut» fjerner innsjekken uten å lagre et besøk.
+- Rettede besøk merkes «rettet av …» (holder du musen over, ser du når). Rettes et besøk som ble sjekket ut automatisk kl. 23, forsvinner «automatisk»-merket.
+- Timer per person regnes ut på nytt med de rettede tidene.
+- Alt logges i CloudWatch med hvem som gjorde det.

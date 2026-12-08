@@ -8503,6 +8503,77 @@ async function webDeleteUser(user, targetId) {
   return runDeleteUser({ targetId, requestedBy: user.id });
 }
 
+// ---------- Rette registrerte besøk (innsjekk på huset) ----------
+
+const visitKey = (uid, checkedInAt) => ({ PK: `USER#${uid}`, SK: `VISIT#${checkedInAt}` });
+
+// Endre dato og klokkeslett på et besøk. Er ut-tiden før inn-tiden, regnes den som etter midnatt.
+async function webEditVisit(user, uid, checkedInAt, { date, inTime, outTime }) {
+  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
+  const old = await getItem(visitKey(uid, checkedInAt));
+  if (!old) return { err: "Fant ikke besøket (kanskje slettet allerede)." };
+  const okTime = (t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t ?? "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date ?? "") || !okTime(inTime) || !okTime(outTime))
+    return { err: "Fyll inn dato og begge klokkeslett." };
+  const inIso = osloLocalToIso(date, inTime);
+  let outIso = osloLocalToIso(date, outTime);
+  if (outIso <= inIso) outIso = osloLocalToIso(addDays(date, 1), outTime);
+  const minutes = Math.round((Date.parse(outIso) - Date.parse(inIso)) / 60000);
+  if (minutes > 24 * 60) return { err: "Et besøk kan ikke vare mer enn 24 timer." };
+  if (Date.parse(inIso) > Date.now()) return { err: "Innsjekken kan ikke være i fremtiden." };
+  const item = {
+    ...old,
+    ...visitKey(uid, inIso),
+    checkedInAt: inIso,
+    checkedOutAt: outIso,
+    minutes,
+    editedBy: user.id,
+    editedAt: now(),
+  };
+  delete item.auto; // rettet av en leder, ikke lenger «automatisk»
+  if (inIso === checkedInAt) {
+    await db.send(new PutCommand({ TableName: TABLE, Item: item }));
+  } else {
+    const r = await transact([
+      { Delete: { TableName: TABLE, Key: visitKey(uid, checkedInAt), ConditionExpression: "attribute_exists(PK)" } },
+      { Put: { TableName: TABLE, Item: item, ConditionExpression: "attribute_not_exists(PK)" } },
+    ]);
+    if (!r.ok) return { err: "Det finnes allerede et besøk med samme inn-tid for denne personen." };
+  }
+  console.log("Besøk rettet", uid, checkedInAt, "->", inIso, outIso, "av", user.id);
+  return { ok: `✅ Besøket til <@${uid}> er rettet: ${date.split("-").reverse().join(".")} kl. ${inTime}–${outTime} (${Math.floor(minutes / 60)} t ${minutes % 60} min).` };
+}
+
+async function webDeleteVisit(user, uid, checkedInAt) {
+  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
+  try {
+    await db.send(
+      new DeleteCommand({ TableName: TABLE, Key: visitKey(uid, checkedInAt), ConditionExpression: "attribute_exists(PK)" }),
+    );
+  } catch (err) {
+    if (err.name === "ConditionalCheckFailedException") return { err: "Besøket var allerede slettet." };
+    throw err;
+  }
+  console.log("Besøk slettet", uid, checkedInAt, "av", user.id);
+  return { ok: `🗑️ Besøket til <@${uid}> er slettet.` };
+}
+
+// Fjerne en innsjekk uten å lagre besøket (f.eks. sjekket inn ved en feil)
+async function webRemovePresence(user, uid) {
+  if (!canManage(webInteraction(user))) return { err: NO_ACCESS };
+  try {
+    await db.send(
+      new DeleteCommand({ TableName: TABLE, Key: presenceKey(uid), ConditionExpression: "attribute_exists(PK)" }),
+    );
+  } catch (err) {
+    if (err.name === "ConditionalCheckFailedException") return { err: "Personen var ikke sjekket inn." };
+    throw err;
+  }
+  await refreshPresenceBoard().catch(() => {});
+  console.log("Innsjekk fjernet", uid, "av", user.id);
+  return { ok: `🗑️ Innsjekken til <@${uid}> er fjernet uten å lagre besøket.` };
+}
+
 async function webCheckOut(uid) {
   const done = await checkOutUser(uid);
   if (done) await refreshPresenceBoard().catch(() => {});
@@ -8531,6 +8602,9 @@ const webApi = {
   webNames,
   webDeleteUser,
   webCheckOut,
+  webEditVisit,
+  webDeleteVisit,
+  webRemovePresence,
   webEditTemplate,
   webCreateTemplate,
   webEditMeetingTemplate,

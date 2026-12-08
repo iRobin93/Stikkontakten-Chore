@@ -22,6 +22,9 @@ test("safeBack slipper bare egne sider gjennom", () => {
   assert.equal(w.safeBack("https://evil.example"), "/admin");
   assert.equal(w.safeBack("//evil.example"), "/admin");
   assert.equal(w.safeBack("/admin/../x"), "/admin");
+  assert.equal(w.safeBack("/admin/tilstede?dager=90"), "/admin/tilstede?dager=90");
+  assert.equal(w.safeBack("/admin?x=https://evil.example"), "/admin");
+  assert.equal(w.safeBack("/admin/x?y=1#z"), "/admin");
 });
 
 test("økt: gyldig, manipulert og utløpt", () => {
