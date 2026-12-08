@@ -674,3 +674,25 @@ På nettsiden under **Tilstede**:
 - Rettede besøk merkes «rettet av …» (holder du musen over, ser du når). Rettes et besøk som ble sjekket ut automatisk kl. 23, forsvinner «automatisk»-merket.
 - Timer per person regnes ut på nytt med de rettede tidene.
 - Alt logges i CloudWatch med hvem som gjorde det.
+
+## Fase 33: alle med Frivillig-rollen på nettsiden
+
+Siden **Frivillige** viser nå alle som har Frivillig-rollen i Discord, også de som ikke har fått poeng ennå («ingen poeng ennå»).
+
+**Må gjøres én gang:** boten må få lov til å se medlemslisten.
+
+1. Discord Developer Portal → appen din → **Bot**.
+2. Under **Privileged Gateway Intents**: slå på **Server Members Intent**.
+3. Trykk **Save Changes**.
+
+Det trengs ingen ny kode eller omstart. Er det ikke slått på, viser siden bare de som har fått poeng (som før), med en melding om hva som mangler. Boten trenger ikke godkjenning fra Discord for dette så lenge den er i færre enn 100 servere.
+
+**På siden**
+
+- **Med Frivillig-rollen** (standard): alle med rollen, sortert etter totalt opptjente poeng, deretter navn.
+- **Har ikke rollen lenger:** de som har poeng eller pause, men ikke lenger har rollen.
+- **Alle:** begge deler.
+- **Søk etter navn** øverst.
+- Klikk på et navn for poenglogg, justering, pause og sletting. Det virker også for de uten poeng.
+
+Medlemslisten hentes på nytt hvert 5. minutt, så nye frivillige dukker opp innen 5 minutter. Navnene hentes samtidig, så siden blir ikke tregere med mange frivillige. Boter vises aldri.

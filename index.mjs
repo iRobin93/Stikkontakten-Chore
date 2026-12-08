@@ -8245,27 +8245,88 @@ async function webMeetings() {
   );
 }
 
+// Alle medlemmer med Frivillig-rollen (hurtigbuffer i 5 min). Krever at «Server Members Intent»
+// er slått på for boten i Discord Developer Portal. Uten den gir Discord 403, og vi bruker bare profilene.
+let roleMembersCache = null;
+async function membersWithRole(roleId) {
+  const g = guildIdOf(await loadSettings());
+  if (!g || !roleId) return { members: [], error: roleId ? "noGuild" : "noRole" };
+  if (roleMembersCache?.key === `${g}:${roleId}` && Date.now() - roleMembersCache.at < 5 * 60000)
+    return roleMembersCache.value;
+  const members = [];
+  let after = "0";
+  try {
+    for (let page = 0; page < 20; page++) {
+      const batch = await discord(`/guilds/${g}/members?limit=1000&after=${after}`);
+      for (const m of batch)
+        if (m.roles?.includes(roleId) && !m.user?.bot)
+          members.push({
+            id: m.user.id,
+            name: m.nick || m.user.global_name || m.user.username,
+            joinedAt: m.joined_at,
+          });
+      if (batch.length < 1000) break;
+      after = batch.at(-1).user.id;
+    }
+  } catch (err) {
+    if (err.status === 403 || err.status === 401) {
+      console.warn("Fikk ikke liste medlemmer. Er «Server Members Intent» slått på?", err.message);
+      return { members: [], error: "intent" };
+    }
+    throw err;
+  }
+  // Navnene er hentet uansett, så legg dem i navnebufferen (sparer ett oppslag per person)
+  freshNameCache();
+  for (const m of members) webNameCache.set(m.id, m.name);
+  const value = { members, error: null };
+  roleMembersCache = { key: `${g}:${roleId}`, at: Date.now(), value };
+  return value;
+}
+
+// Alle frivillige: de med Frivillig-rollen (også uten poeng) og alle som har en profil
 async function webVolunteers() {
   const [profiles, settings] = await Promise.all([
     scanAll({ FilterExpression: "SK = :p", ExpressionAttributeValues: { ":p": "PROFILE" } }),
     loadSettings(),
   ]);
+  const { members, error } = await membersWithRole(settings.volunteerRoleId);
+  const roleIds = new Set(members.map((m) => m.id));
   const today = todayOslo();
-  return profiles
-    .filter((p) => p.PK.startsWith("USER#"))
-    .map((p) => {
-      const streak = effectiveStreak(p, today, settings);
-      return {
-        id: p.PK.slice(5),
-        points: p.points ?? 0,
-        totalEarned: p.totalEarned ?? 0,
-        level: levelFor(p.totalEarned ?? 0, settings).name,
-        streak,
-        multiplier: multiplierFor(streak, settings),
-        pausedUntil: p.pausedUntil && today < p.pausedUntil ? p.pausedUntil : null,
-      };
-    })
-    .sort((a, b) => b.totalEarned - a.totalEarned);
+  const byId = new Map();
+  for (const p of profiles.filter((x) => x.PK.startsWith("USER#"))) {
+    const id = p.PK.slice(5);
+    const streak = effectiveStreak(p, today, settings);
+    byId.set(id, {
+      id,
+      points: p.points ?? 0,
+      totalEarned: p.totalEarned ?? 0,
+      level: levelFor(p.totalEarned ?? 0, settings).name,
+      streak,
+      multiplier: multiplierFor(streak, settings),
+      pausedUntil: p.pausedUntil && today < p.pausedUntil ? p.pausedUntil : null,
+    });
+  }
+  for (const m of members)
+    if (!byId.has(m.id))
+      byId.set(m.id, {
+        id: m.id,
+        points: 0,
+        totalEarned: 0,
+        level: levelFor(0, settings).name,
+        streak: 0,
+        multiplier: 1,
+        pausedUntil: null,
+        noProfile: true,
+      });
+  const list = [...byId.values()].map((v) => ({
+    ...v,
+    // Har profil, men ikke lenger rollen (bare når vi faktisk kjenner medlemslisten)
+    formerVolunteer: !error && settings.volunteerRoleId ? !roleIds.has(v.id) : false,
+  }));
+  list.sort((a, b) => b.totalEarned - a.totalEarned);
+  list.membersError = error;
+  list.roleCount = members.length;
+  return list;
 }
 
 async function webUserLog(uid, limit = 50) {
@@ -8291,11 +8352,16 @@ async function webVisits(days = 30) {
 // Navn på brukere, med hurtigbuffer på tvers av forespørsler (10 min)
 const webNameCache = new Map();
 let webNameCacheAt = 0;
-async function webNames(ids) {
+// Tømmer navnebufferen når den er eldre enn 10 min
+function freshNameCache() {
   if (Date.now() - webNameCacheAt > 10 * 60000) {
     webNameCache.clear();
     webNameCacheAt = Date.now();
   }
+}
+
+async function webNames(ids) {
+  freshNameCache();
   await lookupNames(ids.filter(Boolean), webNameCache).catch((e) =>
     console.warn("Navneoppslag feilet", e.message),
   );

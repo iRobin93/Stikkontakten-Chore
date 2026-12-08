@@ -1160,27 +1160,55 @@ async function actMtplEdit(ctx, form) {
  * ============================================================ */
 
 async function pageVolunteers(ctx) {
-  const { api } = ctx;
-  const list = await api.webVolunteers();
-  const names = await namesFor(ctx, list.map((v) => v.id));
+  const { api, req } = ctx;
+  const all = await api.webVolunteers();
+  const names = await namesFor(ctx, all.map((v) => v.id));
+  const q = (req.query.get("q") ?? "").trim().toLowerCase();
+  const show = req.query.get("vis") ?? "aktive";
+  let list = all;
+  if (show === "aktive") list = list.filter((v) => !v.formerVolunteer);
+  if (show === "tidligere") list = list.filter((v) => v.formerVolunteer);
+  if (q) list = list.filter((v) => (names.get(v.id) ?? "").toLowerCase().includes(q) || v.id.includes(q));
+  const former = all.filter((v) => v.formerVolunteer).length;
+  const noPoints = list.filter((v) => !v.totalEarned).length;
+  list = [...list].sort(
+    (a, b) => b.totalEarned - a.totalEarned || (names.get(a.id) ?? a.id).localeCompare(names.get(b.id) ?? b.id, "nb"),
+  );
   const rows = list
     .map(
-      (v) => `<tr><td><a href="/admin/frivillige/${esc(v.id)}">${nameOf(names, v.id)}</a></td><td>${esc(v.points)}</td><td>${esc(v.totalEarned)}</td>
+      (v) => `<tr><td><a href="/admin/frivillige/${esc(v.id)}">${nameOf(names, v.id)}</a>${v.formerVolunteer ? ' <span class="tag warn">har ikke Frivillig-rollen</span>' : ""}</td>
+      <td>${esc(v.points)}</td><td>${esc(v.totalEarned)}</td>
       <td>${esc(v.level)}</td><td>${v.streak ? `${esc(v.streak)} uke${v.streak === 1 ? "" : "r"} (×${esc(api.fmtMult(v.multiplier))})` : "–"}</td>
-      <td>${v.pausedUntil ? `<span class="tag warn">pause til ${esc(api.fmtDate(v.pausedUntil))}</span>` : ""}</td></tr>`,
+      <td>${v.pausedUntil ? `<span class="tag warn">pause til ${esc(api.fmtDate(v.pausedUntil))}</span>` : !v.totalEarned ? '<span class="tag">ingen poeng ennå</span>' : ""}</td></tr>`,
     )
     .join("");
+  const tab = (key, label) =>
+    key === show ? `<b>${label}</b>` : `<a href="/admin/frivillige?vis=${key}${q ? `&q=${encodeURIComponent(q)}` : ""}">${label}</a>`;
+  const notice =
+    all.membersError === "intent"
+      ? `<div class="flash err">Viser bare frivillige som har fått poeng. For å se <b>alle</b> med Frivillig-rollen: slå på <b>Server Members Intent</b> for boten i Discord Developer Portal (Bot → Privileged Gateway Intents). Se «Fase 33» i SETUP.md.</div>`
+      : all.membersError === "noRole"
+        ? `<div class="flash err">Frivillig-rollen er ikke satt i innstillingene, så bare de med poeng vises.</div>`
+        : "";
   const body = `${flashHtml(ctx, names)}
   <h1>Frivillige</h1>
-  <div class="card">${list.length ? `<div class="scroll"><table><tr><th>Navn</th><th>Poeng</th><th>Totalt opptjent</th><th>Nivå</th><th>Streak</th><th></th></tr>${rows}</table></div>` : '<p class="muted">Ingen har fått poeng ennå.</p>'}
-  <p class="small muted">Viser alle som har fått poeng eller pause. Klikk på et navn for logg og justering.</p></div>`;
+  ${notice}
+  <div class="card">
+    <form method="get" action="/admin/frivillige" class="row" style="margin-bottom:6px">
+      <input type="hidden" name="vis" value="${esc(show)}">
+      <label style="flex:3 1 220px">Søk etter navn<input type="text" name="q" value="${esc(req.query.get("q") ?? "")}" placeholder="F.eks. Ola"></label>
+      <div style="margin-bottom:10px"><button class="sec">Søk</button></div>
+    </form>
+    <p class="small">Vis: ${tab("aktive", `Med Frivillig-rollen${all.membersError || all.roleCount == null ? "" : ` (${all.roleCount})`}`)} · ${tab("tidligere", `Har ikke rollen lenger (${former})`)} · ${tab("alle", "Alle")}</p>
+    ${list.length ? `<div class="scroll"><table><tr><th>Navn</th><th>Poeng</th><th>Totalt opptjent</th><th>Nivå</th><th>Streak</th><th></th></tr>${rows}</table></div>` : `<p class="muted">${q ? "Ingen treff." : "Ingen her."}</p>`}
+    <p class="small muted">${list.length} vist${noPoints ? `, ${noPoints} uten poeng ennå` : ""}. Klikk på et navn for logg, justering og pause.</p></div>`;
   return layout({ title: "Frivillige", ctx, active: "/admin/frivillige" }, body);
 }
 
 async function pageVolunteer(ctx, uid) {
   const { api } = ctx;
   const [list, log] = await Promise.all([api.webVolunteers(), api.webUserLog(uid)]);
-  const v = list.find((x) => x.id === uid) ?? { id: uid, points: 0, totalEarned: 0, level: "–", streak: 0, multiplier: 1 };
+  const v = list.find((x) => x.id === uid) ?? { id: uid, points: 0, totalEarned: 0, level: "Rekrutt", streak: 0, multiplier: 1 };
   const names = await namesFor(ctx, [uid, ...log.map((l) => l.givenBy).filter((g) => /^\d+$/.test(g ?? "")), ...log.flatMap((l) => idsIn(l.reason))]);
   const back = `/admin/frivillige/${uid}`;
   const logRows = log
