@@ -55,6 +55,39 @@ const commands = [
         required: true,
         max_length: 300,
       },
+      {
+        type: INTEGER,
+        name: "poeng",
+        description: "Hvor mange poeng synes du den bør gi? (admin bestemmer til slutt)",
+        min_value: 1,
+        max_value: 1000,
+      },
+      {
+        type: STRING,
+        name: "størrelse",
+        description: "Hvor stor er oppgaven?",
+        choices: [
+          { name: "Lite", value: "small" },
+          { name: "Middels", value: "medium" },
+          { name: "Stort", value: "large" },
+        ],
+      },
+      {
+        type: BOOLEAN,
+        name: "bilde_påkrevd",
+        description: "Bør man legge ved bilde når den er ferdig?",
+      },
+      {
+        type: BOOLEAN,
+        name: "kan_være_unødvendig",
+        description: "Kan det hende den ikke trengs noen ganger (f.eks. søppel som ikke er full)?",
+      },
+      {
+        type: STRING,
+        name: "frist",
+        description: "Forslag til frist (ÅÅÅÅ-MM-DD)",
+        max_length: 10,
+      },
     ],
   },
 
@@ -149,6 +182,11 @@ const commands = [
         name: "kan_være_unødvendig",
         description: "Kan meldes «Ikke nødvendig» (f.eks. søppel som ikke er fullt). Gir litt poeng for å sjekke",
       },
+      {
+        type: BOOLEAN,
+        name: "bilde_påkrevd",
+        description: "Må ferdigmeldingen ha bilde?",
+      },
     ],
   },
   {
@@ -200,6 +238,11 @@ const commands = [
         type: BOOLEAN,
         name: "kan_være_unødvendig",
         description: "Kan meldes «Ikke nødvendig» (f.eks. søppel som ikke er fullt). Gir litt poeng for å sjekke",
+      },
+      {
+        type: BOOLEAN,
+        name: "bilde_påkrevd",
+        description: "Må ferdigmeldingen ha bilde?",
       },
     ],
   },
@@ -311,6 +354,11 @@ const commands = [
         type: BOOLEAN,
         name: "kan_være_unødvendig",
         description: "Kan meldes «Ikke nødvendig» (f.eks. søppel som ikke er fullt). Gir litt poeng for å sjekke",
+      },
+      {
+        type: BOOLEAN,
+        name: "bilde_påkrevd",
+        description: "Må ferdigmeldingen ha bilde?",
       },
     ],
   },
@@ -555,7 +603,65 @@ const commands = [
       { type: STRING, name: "verdi", description: "Ny verdi" },
     ],
   },
+  {
+    name: "pause",
+    description: "Se, sett eller opphev pause fra påmelding (admin/leder)",
+    options: [
+      { type: USER, name: "bruker", description: "Hvem?", required: true },
+      {
+        type: INTEGER,
+        name: "dager",
+        description: "Antall dager pause. 0 = opphev. La stå tom for å se status.",
+        min_value: 0,
+        max_value: 90,
+      },
+    ],
+  },
+  {
+    name: "slett-bruker",
+    description: "Slett alt boten har lagret om en person (personvern, admin)",
+    options: [
+      { type: USER, name: "bruker", description: "Hvem?" },
+      {
+        type: STRING,
+        name: "id",
+        description: "Discord-ID (hvis personen har forlatt serveren)",
+        max_length: 25,
+      },
+    ],
+  },
 ];
+
+// Kommandoer for admin/ledere skjules for frivillige i kommandolisten. De vises for alle med
+// Discord-tillatelsen «Administrer arrangementer» (Manage Events) eller «Administrator».
+// /oppsett gir admin- og lederrollen denne tillatelsen. Boten sjekker uansett rollene selv.
+// /oppsett er ikke med, fordi første oppsett må kunne kjøres av hvem som helst.
+// Sett HIDE_ADMIN_COMMANDS=0 for å vise alle kommandoer for alle (som før).
+const MANAGE_EVENTS = String(1n << 33n);
+const STAFF = new Set([
+  "oppgave-ny",
+  "oppgave-rediger",
+  "oppgave-slett",
+  "poeng-juster",
+  "logg",
+  "mal-ny",
+  "mal-liste",
+  "mal-slett",
+  "møte",
+  "eksport",
+  "frivillig-knapp",
+  "frivillig-synk",
+  "møtemal-ny",
+  "møtemal-rediger",
+  "møtemal-liste",
+  "møtemal-slett",
+  "innstillinger",
+  "pause",
+  "slett-bruker",
+]);
+if (process.env.HIDE_ADMIN_COMMANDS !== "0")
+  for (const c of commands)
+    if (STAFF.has(c.name)) c.default_member_permissions = MANAGE_EVENTS;
 
 const { APP_ID, BOT_TOKEN, GUILD_ID } = process.env;
 const url = GUILD_ID

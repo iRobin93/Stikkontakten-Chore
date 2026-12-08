@@ -17,8 +17,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: node --check register.mjs
       - run: node register.mjs
         env:
           APP_ID: ${{ secrets.DISCORD_APP_ID }}
           BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           GUILD_ID: ${{ vars.GUILD_ID }}
+          HIDE_ADMIN_COMMANDS: ${{ vars.HIDE_ADMIN_COMMANDS }}

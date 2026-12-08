@@ -14,6 +14,7 @@ import {
   BatchGetCommand,
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
+import { LambdaClient, InvokeCommand } from "@aws-sdk/client-lambda";
 import { randomBytes, randomUUID } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
 
@@ -67,6 +68,12 @@ const DEFAULT_SETTINGS = {
   streakStep: 0.1, // +0,1 per streak-uke
   streakMax: 0.5, // maks streak-bonus (×1,5 etter 5 uker)
   multiplierCap: 1.5,
+  streakFreeSkips: 0, // «frie hopp» per kvartal: tapte uker som ikke tar ned streaken (0 = av)
+  // Pause ved uteblivelser (0 = av). Teller oppgaver med passert frist og møter man ikke kom på,
+  // uten å ha sluppet/meldt seg av.
+  noShowLimit: 0,
+  noShowPauseDays: 14,
+  noShowWindowDays: 90,
   // Takk, idé, ny gjest
   thanksPoints: 2,
   thanksMaxPerWeek: 3,
@@ -215,6 +222,30 @@ const SETTING_DEFS = {
     max: 5,
     label: "Multiplikator: maks totalt (f.eks. 1,5)",
   },
+  streakFreeSkips: {
+    type: "int",
+    min: 0,
+    max: 13,
+    label: "Streak: frie hopp per kvartal (uker uten oppmøte som ikke teller, 0 = av)",
+  },
+  noShowLimit: {
+    type: "int",
+    min: 0,
+    max: 20,
+    label: "Pause: antall uteblivelser som gir pause fra påmelding (0 = av)",
+  },
+  noShowPauseDays: {
+    type: "int",
+    min: 1,
+    max: 90,
+    label: "Pause: antall dager",
+  },
+  noShowWindowDays: {
+    type: "int",
+    min: 7,
+    max: 365,
+    label: "Pause: uteblivelser telles innenfor så mange dager",
+  },
   thanksPoints: { type: "int", min: 0, max: 1000, label: "Poeng per takk" },
   thanksMaxPerWeek: {
     type: "int",
@@ -362,6 +393,12 @@ const isAdmin = (i) =>
   hasAnyRole(i, adminRoleId(), process.env.ADMIN_ROLE_ID) ||
   isLeader(i);
 const canManage = (i) => isAdmin(i);
+// Discord-tillatelsen «Administrator» (servereier o.l.). Brukes som eneste unntak fra
+// regelen om at man ikke kan godkjenne sitt eget arbeid, så små oppsett med én voksen ikke låser seg.
+const isServerAdmin = (i) =>
+  (BigInt(i.member?.permissions ?? 0) & 0x8n) !== 0n;
+const SELF_REVIEW =
+  "Du kan ikke godkjenne eller avslå noe du selv har sendt inn eller var med på 🙂 Be en annen admin eller leder.";
 
 /* ============================================================
  * Discord REST
@@ -561,15 +598,30 @@ async function getTasks(ids) {
   return out;
 }
 
-async function loadSettings() {
-  const item = await getItem({ PK: "CONFIG", SK: "SETTINGS" });
-  const { PK, SK, updatedAt, ...stored } = item ?? {};
-  cachedSettings = { ...DEFAULT_SETTINGS, ...stored };
-  return cachedSettings;
+// Innstillingene hentes én gang per forespørsel/jobb og gjenbrukes (resetSettingsCache kalles
+// i starten av handleren og etter hver lagring). Sparer mange DynamoDB-kall per klikk.
+let settingsPromise = null;
+function resetSettingsCache() {
+  settingsPromise = null;
+}
+function loadSettings() {
+  settingsPromise ??= getItem({ PK: "CONFIG", SK: "SETTINGS" }).then(
+    (item) => {
+      const { PK, SK, updatedAt, ...stored } = item ?? {};
+      cachedSettings = { ...DEFAULT_SETTINGS, ...stored };
+      return cachedSettings;
+    },
+    (err) => {
+      settingsPromise = null; // prøv igjen neste gang
+      throw err;
+    },
+  );
+  return settingsPromise;
 }
 
 // Lagrer flere innstillinger i én operasjon
 async function saveSettings(values) {
+  resetSettingsCache();
   const entries = Object.entries(values);
   if (!entries.length) return;
   const names = {};
@@ -714,6 +766,11 @@ function pointsOps({
     values[":sv"] = streak.value;
     values[":sw"] = streak.week;
     values[":sm"] = streak.monday;
+    if (streak.freeSkipQuarter) {
+      sets.push("freeSkipQuarter = :fq", "freeSkipsUsed = :fu");
+      values[":fq"] = streak.freeSkipQuarter;
+      values[":fu"] = streak.freeSkipsUsed;
+    }
   }
   const update = {
     Update: {
@@ -780,6 +837,7 @@ function taskLine(t, myStatus) {
     t.claimedBy ? "📤 ferdigmeldt, venter på godkjenning" : `${n} påmeldt`,
   ];
   if (t.deadline) parts.push(`frist ${fmtDate(t.deadline)}`);
+  if (t.photoRequired) parts.push("📸 krever bilde");
   let line = parts.join(" · ");
   if (t.description) line += `\n> ${t.description.slice(0, 80)}`;
   if (myStatus && MY_STATUS_TEXT[myStatus])
@@ -872,7 +930,9 @@ async function renderMine(userId, notice = "") {
 
   const lines = shown.map((s) => {
     const t = byId.get(s.taskId);
-    const when = t.deadline ? ` · frist ${fmtDate(t.deadline)}` : "";
+    const when =
+      (t.deadline ? ` · frist ${fmtDate(t.deadline)}` : "") +
+      (t.photoRequired ? " · 📸 krever bilde" : "");
     const taken =
       s.status === "active" && t.claimedBy && t.claimedBy !== userId
         ? "\n⏳ Noen andre har ferdigmeldt denne. Blir den ikke godkjent, kan du fortsatt ta den."
@@ -918,6 +978,8 @@ async function renderMine(userId, notice = "") {
  * ============================================================ */
 
 async function signUp(taskId, userId) {
+  const paused = await pauseOf(userId);
+  if (paused) return pauseText(paused);
   const task = await getTask(taskId);
   if (!task || task.status !== "open")
     return "Den oppgaven finnes ikke lenger eller er ikke åpen.";
@@ -1097,7 +1159,8 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
   if (task.description) lines.push(task.description.slice(0, 1000), "");
   lines.push(
     `${SIZES[task.size] ?? task.size} · ${task.points} poeng` +
-      (task.deadline ? ` · frist ${fmtDate(task.deadline)}` : ""),
+      (task.deadline ? ` · frist ${fmtDate(task.deadline)}` : "") +
+      (task.photoRequired ? " · 📸 krever bilde (bruk `/ferdig` med bilde)" : ""),
   );
   if (state === "open") {
     const shown = signed.slice(0, 40).map((u) => `<@${u}>`).join(", ");
@@ -1234,6 +1297,9 @@ function mentionList(ids) {
 }
 
 const KEY_SKIP = "kan_være_unødvendig";
+const KEY_PHOTO = "bilde_påkrevd";
+const PHOTO_REQUIRED_TEXT = (title, skip) =>
+  `📸 **${title}** krever bilde. Skriv \`/ferdig\`, velg oppgaven${skip ? ", sett `ikke_nødvendig` til True" : ""} og legg ved et bilde i \`bilde\`. Bildet skal vise oppgaven, ikke personer.`;
 
 // Poeng til hver som sjekket en oppgave som ikke trengtes (minst 1 hvis oppgaven gir poeng)
 function skipPoints(points, pct) {
@@ -1326,6 +1392,8 @@ async function startFinish(i, taskId, userId, attachment, mode = "done") {
     return ephemeral("Denne oppgaven kan ikke meldes som «Ikke nødvendig». Den må gjøres 🙂");
   if (attachment?.content_type && !attachment.content_type.startsWith("image/"))
     return ephemeral("Vedlegget må være et bilde.");
+  if (c.task.photoRequired && !attachment?.url)
+    return ephemeral(PHOTO_REQUIRED_TEXT(c.task.title, mode === "skip"));
 
   const others = (
     await queryAll({
@@ -1414,6 +1482,8 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
   const skip = mode === "skip";
   if (skip && !task.canSkip)
     return ephemeral("Denne oppgaven kan ikke meldes som «Ikke nødvendig».");
+  if (task.photoRequired && !attachment?.url)
+    return ephemeral(PHOTO_REQUIRED_TEXT(task.title, skip));
 
   const helpers = [...new Set(chosen)].filter((h) => h && h !== userId);
   if (helpers.length) {
@@ -1794,6 +1864,93 @@ async function rejectCompletion(taskId, userId, reviewerId, comment) {
   return { ok: true, task };
 }
 
+// Er admin/leder selv den som ferdigmeldte, eller en av dem som var med? Da kan hen ikke vurdere den.
+async function isOwnCompletion(i, taskId, targetId) {
+  if (isServerAdmin(i)) return false;
+  const me = userOf(i).id;
+  if (targetId === me) return true;
+  const completion = await getItem(completionKey(taskId, targetId)).catch(() => null);
+  return (completion?.helpers ?? []).includes(me);
+}
+
+// Godkjenner og lager den nye teksten til meldingen i admin-kanalen.
+// Gir { payload } ved suksess, { handled: true, payload } hvis allerede behandlet, ellers { text }.
+async function approveAndRender(taskId, targetId, reviewerId, embeds) {
+  const r = await approveCompletion(taskId, targetId, reviewerId);
+  if (!r.ok) {
+    if (r.handled)
+      return {
+        handled: true,
+        payload: {
+          content: "✔️ Denne ferdigmeldingen er allerede behandlet.",
+          embeds,
+          components: [],
+        },
+      };
+    return { text: r.text };
+  }
+  const after = await afterApproval(r, targetId);
+  const photoNote = after.wantsPhoto
+    ? after.queued
+      ? " · 📸 bilde sendes til bildekanalen"
+      : " · ⚠️ bildet ble ikke publisert (bakgrunnsjobb mangler, se oppsett)"
+    : after.noChannel
+      ? " · ℹ️ bildet ble ikke publisert fordi bildekanalen ikke er satt (/innstillinger)"
+      : "";
+  return {
+    payload: {
+      content: `✅ Godkjent av <@${reviewerId}> · <@${targetId}> fikk ${r.award.delta} poeng for **${r.task.title}**${r.kind === "skip" ? " (sjekket, ikke nødvendig)" : ""}${awardNote(r.award)}${helperText(r)}${photoNote}`,
+      embeds,
+      components: [],
+      allowed_mentions: { parse: [] },
+    },
+  };
+}
+
+// Bakgrunnsjobb for Godkjenn-knappen: godkjenner og oppdaterer meldingen via interaction-webhooken
+async function runApproveJob(p) {
+  const edit = (body) =>
+    discord(`/webhooks/${p.appId}/${p.token}/messages/@original`, {
+      method: "PATCH",
+      body: { allowed_mentions: { parse: [] }, ...body },
+    }).catch((e) => console.warn("Kunne ikke oppdatere godkjenningsmeldingen", e.message));
+  try {
+    const res = await approveAndRender(p.taskId, p.targetId, p.reviewerId, p.embeds);
+    // Allerede behandlet (dobbeltklikk, eller nytt forsøk etter en feil): vis det som står i databasen.
+    // Vent litt først, så jobben som faktisk godkjente, rekker å skrive sin (mer detaljerte) tekst.
+    if (res.handled) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const c = await getItem(completionKey(p.taskId, p.targetId)).catch(() => null);
+      const content =
+        c?.status === "approved"
+          ? `✅ Godkjent av <@${c.reviewedBy}> · <@${p.targetId}> fikk ${c.pointsAwarded ?? "?"} poeng`
+          : c?.status === "rejected"
+            ? `❌ Avslått av <@${c.reviewedBy}>`
+            : "✔️ Denne ferdigmeldingen er allerede behandlet.";
+      await edit({ content, embeds: p.embeds, components: [] });
+      return { handled: true };
+    }
+    if (res.payload) {
+      await edit(res.payload);
+      return { approved: true };
+    }
+    await edit({
+      content: `⚠️ ${res.text} Prøv igjen.`,
+      embeds: p.embeds,
+      components: p.components,
+    });
+    return { error: res.text };
+  } catch (err) {
+    console.error("Godkjenning feilet", err);
+    await edit({
+      content: "⚠️ Noe gikk galt under godkjenningen. Trykk Godkjenn igjen (det gir aldri dobbelt poeng).",
+      embeds: p.embeds,
+      components: p.components,
+    });
+    return { error: err.message };
+  }
+}
+
 /* ============================================================
  * Innsjekk (EventBridge, hver time)
  * ============================================================ */
@@ -1817,6 +1974,9 @@ function checkinPayload(task, userId, days) {
 
 async function runCheckins() {
   const settings = await loadSettings();
+  // Stille timer: vent med innsjekkene til første kjøring etterpå. (Før ble de lagt i DM-kø,
+  // og hadde personen stengt DM, gikk innsjekken tapt i stedet for å havne i reservekanalen.)
+  if (isQuiet(settings)) return { quiet: true };
   const cutoff = new Date(
     Date.now() - settings.checkinDays * 24 * 3600 * 1000,
   ).toISOString();
@@ -1991,6 +2151,10 @@ async function runJob(job, event = {}) {
       return runWeekly();
     case "monthly":
       return runMonthly();
+    case "approve":
+      return runApproveJob(event);
+    case "deleteUser":
+      return runDeleteUser(event);
     case "afterApproval":
       return runAfterApproval(event);
     case "taskEdited":
@@ -2056,6 +2220,12 @@ async function cmdPoeng(i, opts, userId) {
     `🏅 Nivå: **${level.name}**${next ? ` (${Math.max(0, settings[next.min] - total)} poeng til ${next.name})` : ""}`,
     `🔥 Streak: **${streak} uke${streak === 1 ? "" : "r"}**, multiplikator **×${fmtMult(mult)}**`,
   ];
+  if (profile.pausedUntil && todayOslo() < profile.pausedUntil)
+    lines.push(`⏸️ Pause fra påmelding til **${fmtDate(profile.pausedUntil)}**.`);
+  if (settings.noShowLimit > 0)
+    lines.push(
+      `_Kan du ikke likevel? Slipp oppgaven eller meld deg av møtet. ${settings.noShowLimit} uteblivelser uten beskjed gir ${settings.noShowPauseDays} dagers pause fra påmelding._`,
+    );
   return ephemeral(
     lines.join("\n") + (recent ? `\n\n**Siste endringer**\n${recent}` : ""),
   );
@@ -2083,6 +2253,7 @@ async function cmdOppgaveNy(i, opts, userId) {
     deadline: opts.frist,
     createdBy: userId,
     canSkip: opts[KEY_SKIP] === true,
+    photoRequired: opts[KEY_PHOTO] === true,
   });
   await db.send(
     new PutCommand({
@@ -2103,6 +2274,7 @@ async function cmdOppgaveNy(i, opts, userId) {
       (opts.beskrivelse ? `> ${opts.beskrivelse.slice(0, 200)}\n` : "") +
       `${SIZES[size]} · ${points} poeng` +
       (opts.frist ? ` · frist ${fmtDate(opts.frist)}` : "") +
+      (task.photoRequired ? " · 📸 krever bilde" : "") +
       `\nMeld deg på med \`/oppgaver\`! Den som først ferdigmelder, får poengene.`,
   });
 }
@@ -2290,6 +2462,7 @@ async function cmdInnstillinger(i, opts) {
         value === null ? { ":ts": now() } : { ":v": value, ":ts": now() },
     }),
   );
+  resetSettingsCache();
   if (value === null) return ephemeral(`✅ ${def.label}: fjernet.`);
   return ephemeral(`✅ ${def.label}: **${show(opts.innstilling, value)}**`);
 }
@@ -2322,6 +2495,8 @@ const COMMANDS = {
   ide: cmdIde,
   "ny-gjest": cmdNyGjest,
   leaderboard: cmdLeaderboard,
+  pause: cmdPause,
+  "slett-bruker": cmdSlettBruker,
 };
 
 async function handleCommand(i) {
@@ -2474,38 +2649,29 @@ async function handleComponent(i) {
 
     case "approve": {
       if (!canManage(i)) return ephemeral(NO_ACCESS);
-      if (targetId === user.id && !isAdmin(i))
-        return ephemeral("Du kan ikke godkjenne din egen ferdigmelding 🙂");
-      const r = await approveCompletion(taskId, targetId, user.id);
-      if (!r.ok) {
-        // Allerede behandlet: fjern knappene så meldingen ikke blir stående igjen
-        if (r.handled)
-          return updateMessage({
-            content: "✔️ Denne ferdigmeldingen er allerede behandlet.",
-            embeds: i.message?.embeds ?? [],
-            components: [],
-          });
-        return ephemeral(r.text);
-      }
-      const after = await afterApproval(r, targetId);
-      const photoNote = after.wantsPhoto
-        ? after.queued
-          ? " · 📸 bilde sendes til bildekanalen"
-          : " · ⚠️ bildet ble ikke publisert (bakgrunnsjobb mangler, se oppsett)"
-        : after.noChannel
-          ? " · ℹ️ bildet ble ikke publisert fordi bildekanalen ikke er satt (/innstillinger)"
-          : "";
-      return updateMessage({
-        content: `✅ Godkjent av <@${user.id}> · <@${targetId}> fikk ${r.award.delta} poeng for **${r.task.title}**${r.kind === "skip" ? " (sjekket, ikke nødvendig)" : ""}${awardNote(r.award)}${helperText(r)}${photoNote}`,
+      if (await isOwnCompletion(i, taskId, targetId)) return ephemeral(SELF_REVIEW);
+      // Godkjenning gjør mange databasekall. Kjør den i bakgrunnen og svar Discord med en gang
+      // (type 6), så knappen ikke feiler på 3-sekundersgrensen. Meldingen oppdateres når jobben er ferdig.
+      const started = await dispatchAsync({
+        job: "approve",
+        taskId,
+        targetId,
+        reviewerId: user.id,
+        appId: i.application_id,
+        token: i.token,
         embeds: i.message?.embeds ?? [],
-        components: [],
+        components: i.message?.components ?? [],
       });
+      if (started) return json({ type: 6 });
+      // Reserve: bakgrunnsjobb kunne ikke startes, gjør det her
+      return updateMessage(
+        await approveAndRender(taskId, targetId, user.id, i.message?.embeds ?? []),
+      );
     }
 
     case "reject": {
       if (!canManage(i)) return ephemeral(NO_ACCESS);
-      if (targetId === user.id && !isAdmin(i))
-        return ephemeral("Du kan ikke avslå din egen ferdigmelding 🙂");
+      if (await isOwnCompletion(i, taskId, targetId)) return ephemeral(SELF_REVIEW);
       return json({
         type: 9,
         data: {
@@ -2564,6 +2730,24 @@ async function handleComponent(i) {
       return ephemeral(notice);
     }
 
+    case "deluser": {
+      if (!isAdmin(i)) return ephemeral(NO_ACCESS);
+      const started = await dispatchAsync({
+        job: "deleteUser",
+        targetId: taskId, // bruker-ID her
+        requestedBy: user.id,
+        appId: i.application_id,
+        token: i.token,
+      });
+      if (!started)
+        return updateMessage({
+          content:
+            "Jeg klarte ikke å starte slettingen. Sjekk at Lambdaen har tillatelsen `lambda:InvokeFunction` (se SETUP.md).",
+          components: [],
+        });
+      return updateMessage({ content: "⏳ Sletter … Denne meldingen oppdateres når jeg er ferdig.", components: [] });
+    }
+
     case "join_vol":
       return joinVolunteer(i);
 
@@ -2614,8 +2798,7 @@ async function handleModal(i) {
   if (action !== "reject_modal") return ephemeral("Ukjent skjema.");
   const user = userOf(i);
   if (!canManage(i)) return ephemeral(NO_ACCESS);
-  if (targetId === user.id && !isAdmin(i))
-    return ephemeral("Du kan ikke avslå din egen ferdigmelding 🙂");
+  if (await isOwnCompletion(i, taskId, targetId)) return ephemeral(SELF_REVIEW);
 
   const comment = i.data.components?.[0]?.components?.[0]?.value?.trim() ?? "";
   const r = await rejectCompletion(taskId, targetId, user.id, comment);
@@ -2757,6 +2940,7 @@ function buildTaskItem({
   createdBy,
   templateId,
   canSkip,
+  photoRequired,
 }) {
   const id = randomBytes(4).toString("hex");
   const createdAt = now();
@@ -2773,6 +2957,7 @@ function buildTaskItem({
     deadline,
     templateId,
     ...(canSkip ? { canSkip: true } : {}), // kan meldes «Ikke nødvendig»
+    ...(photoRequired ? { photoRequired: true } : {}), // ferdigmelding må ha bilde
     status: "open",
     createdBy,
     createdAt,
@@ -2827,6 +3012,7 @@ async function spawnFromTemplate(tpl, today) {
     createdBy: "system",
     templateId: tpl.id,
     canSkip: tpl.canSkip === true,
+    photoRequired: tpl.photoRequired === true,
   });
   const r = await transact([
     {
@@ -2950,7 +3136,11 @@ async function runNightly() {
     }).catch(() => {});
   }
   const alerts = await untakenAlerts(settings);
-  return { created, meetings, alerts };
+  const noShows = await processNoShows(settings).catch((e) => {
+    console.error("Uteblivelser feilet:", e);
+    return { error: e.message };
+  });
+  return { created, meetings, alerts, noShows };
 }
 
 async function runWeekly() {
@@ -3062,6 +3252,7 @@ async function cmdMalNy(i, opts, userId) {
     anchorDay: dag,
     dueDays: opts.fristdager,
     ...(opts[KEY_SKIP] === true ? { canSkip: true } : {}),
+    ...(opts[KEY_PHOTO] === true ? { photoRequired: true } : {}),
     rotation: "none", // rotasjon er ikke innført ennå
     createdBy: userId,
     createdAt: now(),
@@ -3091,7 +3282,7 @@ async function cmdMalListe(i) {
     return ephemeral("Ingen maler ennå. Lag en med `/mal-ny`.");
   const lines = templates.map(
     (t) =>
-      `• **${t.title}** · ${INTERVALS[t.interval]}, ${describeSchedule(t)} · ${SIZES[t.size]} · ${t.points} poeng`,
+      `• **${t.title}** · ${INTERVALS[t.interval]}, ${describeSchedule(t)} · ${SIZES[t.size]} · ${t.points} poeng${t.photoRequired ? " · 📸 krever bilde" : ""}`,
   );
   return ephemeral(`**Maler**\n${lines.join("\n")}`.slice(0, 1990));
 }
@@ -3307,6 +3498,11 @@ async function cmdMote(i, opts, userId) {
 async function meetingJoin(meetingId, userId) {
   const m = await getItem(meetingKey(meetingId));
   if (!m) return "Fant ikke møtet.";
+  // Obligatoriske møter er alltid åpne, også under pause
+  if (!m.required) {
+    const paused = await pauseOf(userId);
+    if (paused) return pauseText(paused);
+  }
   const settings = await loadSettings();
   if (
     Date.now() >
@@ -3631,12 +3827,38 @@ const modalValue = (i, id) =>
     .find((c) => c.custom_id === id)
     ?.value?.trim() ?? "";
 
+// «ja»/«nei» fra skjemaet. Tom = nei. Ukjent = null.
+function parseYesNo(raw) {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (["", "nei", "n", "no", "false", "0"].includes(v)) return false;
+  if (["ja", "j", "yes", "y", "true", "1"].includes(v)) return true;
+  return null;
+}
+const yesNo = (b) => (b ? "ja" : "nei");
+
+// Feltene i et forslag som vises for admin (og i DM-en til forslagsstilleren)
+function suggestionFields(sug) {
+  const f = [];
+  if (sug.suggestedSize) f.push({ name: "Størrelse", value: SIZES[sug.suggestedSize], inline: true });
+  if (sug.suggestedPoints) f.push({ name: "Foreslåtte poeng", value: String(sug.suggestedPoints), inline: true });
+  if (sug.suggestedDeadline) f.push({ name: "Frist", value: fmtDate(sug.suggestedDeadline), inline: true });
+  f.push({ name: "Bilde påkrevd", value: yesNo(sug.photoRequired), inline: true });
+  f.push({ name: "Kan være unødvendig", value: yesNo(sug.canSkip), inline: true });
+  return f;
+}
+
 async function cmdForesla(i, opts, userId) {
   const settings = await loadSettings();
   if (!settings.adminChannelId)
     return ephemeral(
       "Admin-kanalen er ikke satt opp ennå. Be en admin bruke `/innstillinger`.",
     );
+  const frist = opts.frist?.trim();
+  if (frist) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(frist) || Number.isNaN(Date.parse(frist)))
+      return ephemeral("Skriv fristen som ÅÅÅÅ-MM-DD, f.eks. 2026-12-20. Eller la den stå tom.");
+    if (frist < todayOslo()) return ephemeral("Fristen kan ikke være i fortiden.");
+  }
   const id = randomBytes(4).toString("hex");
   await db.send(
     new PutCommand({
@@ -3647,6 +3869,11 @@ async function cmdForesla(i, opts, userId) {
         id,
         title: opts.tittel,
         description: opts.beskrivelse,
+        suggestedPoints: opts.poeng,
+        suggestedSize: opts["størrelse"],
+        suggestedDeadline: frist || undefined,
+        photoRequired: opts[KEY_PHOTO] === true,
+        canSkip: opts[KEY_SKIP] === true,
         userId,
         status: "pending",
         createdAt: now(),
@@ -3654,12 +3881,25 @@ async function cmdForesla(i, opts, userId) {
       ConditionExpression: "attribute_not_exists(PK)",
     }),
   );
+  const sugView = {
+    suggestedPoints: opts.poeng,
+    suggestedSize: opts["størrelse"],
+    suggestedDeadline: frist || undefined,
+    photoRequired: opts[KEY_PHOTO] === true,
+    canSkip: opts[KEY_SKIP] === true,
+  };
   try {
     await postToChannel(settings.adminChannelId, {
       content: `💡 Nytt oppgaveforslag fra <@${userId}>`,
       allowed_mentions: { parse: [] },
       embeds: [
-        { title: opts.tittel, description: opts.beskrivelse, color: 0xfee75c },
+        {
+          title: opts.tittel,
+          description: opts.beskrivelse,
+          color: 0xfee75c,
+          fields: suggestionFields(sugView),
+          footer: { text: "Du kan endre alt når du godkjenner." },
+        },
       ],
       components: [
         {
@@ -3685,8 +3925,11 @@ async function cmdForesla(i, opts, userId) {
   );
 }
 
-function suggestionOpenModal(action, sugId) {
+async function suggestionOpenModal(action, sugId) {
   if (action === "sg_ok") {
+    // Skjemaet fylles ut med det den frivillige foreslo, så admin bare trenger å justere
+    const sug = await getItem(suggestionKey(sugId)).catch(() => null);
+    const sizeName = { small: "lite", medium: "middels", large: "stort" }[sug?.suggestedSize];
     return json({
       type: 9,
       data: {
@@ -3696,9 +3939,23 @@ function suggestionOpenModal(action, sugId) {
           textInputRow("size", "Størrelse (lite, middels eller stort)", {
             required: true,
             max_length: 10,
+            value: sizeName,
           }),
           textInputRow("points", "Poeng (tom = standard for størrelsen)", {
             max_length: 5,
+            value: sug?.suggestedPoints ? String(sug.suggestedPoints) : undefined,
+          }),
+          textInputRow("photo", "Bilde påkrevd? (ja/nei)", {
+            max_length: 3,
+            value: yesNo(sug?.photoRequired),
+          }),
+          textInputRow("skip", "Kan meldes «Ikke nødvendig»? (ja/nei)", {
+            max_length: 3,
+            value: yesNo(sug?.canSkip),
+          }),
+          textInputRow("deadline", "Frist (ÅÅÅÅ-MM-DD, tom = ingen)", {
+            max_length: 10,
+            value: sug?.suggestedDeadline,
           }),
         ],
       },
@@ -3731,6 +3988,17 @@ async function suggestionApprove(i, sugId) {
   if (pointsRaw && !/^\d{1,5}$/.test(pointsRaw))
     return ephemeral("Poeng må være et helt tall. Trykk Godkjenn og prøv igjen.");
   const points = pointsRaw ? Number(pointsRaw) : settings[SIZE_SETTING[size]];
+  const photoRequired = parseYesNo(modalValue(i, "photo"));
+  const canSkip = parseYesNo(modalValue(i, "skip"));
+  if (photoRequired === null || canSkip === null)
+    return ephemeral("Svar ja eller nei på «Bilde påkrevd» og «Ikke nødvendig». Trykk Godkjenn og prøv igjen.");
+  const deadline = modalValue(i, "deadline") || undefined;
+  if (deadline) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(deadline) || Number.isNaN(Date.parse(deadline)))
+      return ephemeral("Fristen må være ÅÅÅÅ-MM-DD (eller tom). Trykk Godkjenn og prøv igjen.");
+    if (deadline < todayOslo())
+      return ephemeral("Fristen har passert. Velg en ny frist (eller la den stå tom). Trykk Godkjenn og prøv igjen.");
+  }
 
   const sug = await getItem(suggestionKey(sugId));
   if (!sug) return ephemeral("Fant ikke forslaget.");
@@ -3740,7 +4008,10 @@ async function suggestionApprove(i, sugId) {
     description: sug.description,
     size,
     points,
+    deadline,
     createdBy: reviewer,
+    canSkip,
+    photoRequired,
   });
   const r = await transact([
     {
@@ -3771,11 +4042,20 @@ async function suggestionApprove(i, sugId) {
   if (!r.ok) return ephemeral("Dette forslaget er allerede behandlet.");
   await announceTask(task, settings);
 
+  const changedPoints =
+    sug.suggestedPoints && sug.suggestedPoints !== points
+      ? ` Du foreslo ${sug.suggestedPoints}, og en voksen satte den til ${points}.`
+      : "";
   await tryDM(sug.userId, {
-    content: `🎉 Forslaget ditt **${sug.title}** ble godkjent og er lagt ut som oppgave (${points} poeng). Takk for ideen!`,
+    content: `🎉 Forslaget ditt **${sug.title}** ble godkjent og er lagt ut som oppgave (${points} poeng${photoRequired ? ", krever bilde" : ""}).${changedPoints} Takk for ideen!`,
   });
+  const extras = [
+    photoRequired && "krever bilde",
+    canSkip && "kan være unødvendig",
+    deadline && `frist ${fmtDate(deadline)}`,
+  ].filter(Boolean);
   return updateMessage({
-    content: `✅ Godkjent av <@${reviewer}> og publisert som oppgave (${SIZES[size]}, ${points} poeng)`,
+    content: `✅ Godkjent av <@${reviewer}> og publisert som oppgave (${SIZES[size]}, ${points} poeng${extras.length ? `, ${extras.join(", ")}` : ""})`,
     embeds: i.message?.embeds ?? [],
     components: [],
   });
@@ -3878,13 +4158,29 @@ const weeksBetween = (mondayA, mondayB) =>
 const maxStreakWeeks = (s) =>
   s.streakStep > 0 ? Math.ceil(s.streakMax / s.streakStep - 1e-9) : 0;
 
-// Streaken slik den står i dag. Hver hele uke uten oppmøte tar den ned ett trinn.
-function effectiveStreak(profile, today, s) {
-  if (!profile?.lastStreakMonday) return 0;
+// Kvartal for en dato, f.eks. "2026-Q4"
+const quarterOf = (dateStr) =>
+  `${dateStr.slice(0, 4)}-Q${Math.floor((Number(dateStr.slice(5, 7)) - 1) / 3) + 1}`;
+
+// Streaken slik den står i dag. Hver hele uke uten oppmøte tar den ned ett trinn, men de første
+// tapte ukene i kvartalet kan være «frie hopp» (skole, ferie, sykdom) som ikke teller.
+// skipsUsed = hvor mange frie hopp denne pausen bruker (lagres når streaken oppdateres).
+function streakState(profile, today, s) {
+  const quarter = quarterOf(today);
+  if (!profile?.lastStreakMonday) return { streak: 0, skipsUsed: 0, quarter };
   const base = Math.min(profile.attendanceStreak ?? 0, maxStreakWeeks(s));
-  const gap = weeksBetween(profile.lastStreakMonday, mondayOf(today));
-  return gap <= 1 ? base : Math.max(0, base - (gap - 1));
+  const missed = Math.max(0, weeksBetween(profile.lastStreakMonday, mondayOf(today)) - 1);
+  const usedBefore = profile.freeSkipQuarter === quarter ? (profile.freeSkipsUsed ?? 0) : 0;
+  const available = Math.max(0, (s.streakFreeSkips ?? 0) - usedBefore);
+  const skipsUsed = base > 0 ? Math.min(missed, available) : 0;
+  return {
+    streak: Math.max(0, base - (missed - skipsUsed)),
+    skipsUsed,
+    quarter,
+    totalUsed: usedBefore + skipsUsed,
+  };
 }
+const effectiveStreak = (profile, today, s) => streakState(profile, today, s).streak;
 
 function multiplierFor(streak, s, extra = 0) {
   const m = 1 + Math.min(streak * s.streakStep, s.streakMax) + extra; // bonuser summeres
@@ -3898,7 +4194,8 @@ async function computeAward(userId, base, { attendance }) {
     loadSettings(),
   ]);
   const today = todayOslo();
-  let streak = effectiveStreak(profile, today, settings);
+  const state = streakState(profile, today, settings);
+  let streak = state.streak;
   let streakUpdate;
   if (attendance) {
     const thisMonday = mondayOf(today);
@@ -3908,6 +4205,9 @@ async function computeAward(userId, base, { attendance }) {
         value: streak,
         week: isoWeekKey(today),
         monday: thisMonday,
+        ...(state.skipsUsed
+          ? { freeSkipQuarter: state.quarter, freeSkipsUsed: state.totalUsed }
+          : {}),
       };
     }
   }
@@ -4055,8 +4355,6 @@ async function publishPhoto(photoUrl, task, settings, meta = {}) {
 let lambdaClient;
 async function dispatchAsync(payload) {
   try {
-    const { LambdaClient, InvokeCommand } =
-      await import("@aws-sdk/client-lambda");
     lambdaClient ??= new LambdaClient({});
     await lambdaClient.send(
       new InvokeCommand({
@@ -4523,7 +4821,7 @@ async function guestConfirm(i, guestId) {
   const guest = await getItem({ PK: `GUEST#${guestId}`, SK: "META" });
   if (!guest) return ephemeral("Fant ikke meldingen.");
   const reviewer = userOf(i).id;
-  if (guest.userId === reviewer && !isAdmin(i))
+  if (guest.userId === reviewer && !isServerAdmin(i))
     return ephemeral("Du kan ikke bekrefte din egen gjest 🙂");
   const settings = await loadSettings();
   const award = await computeAward(guest.userId, settings.guestPoints, {
@@ -4742,6 +5040,11 @@ async function cmdOppgaveRediger(i, opts, userId) {
   if (opts[KEY_SKIP] !== undefined && opts[KEY_SKIP] !== (task.canSkip === true)) {
     setField("canSkip", opts[KEY_SKIP]);
     labels.push(opts[KEY_SKIP] ? "kan meldes «Ikke nødvendig»" : "«Ikke nødvendig» slått av");
+  }
+  if (opts[KEY_PHOTO] !== undefined && opts[KEY_PHOTO] !== (task.photoRequired === true)) {
+    setField("photoRequired", opts[KEY_PHOTO]);
+    labels.push(opts[KEY_PHOTO] ? "krever bilde" : "bilde ikke påkrevd");
+    notifyParts.push(opts[KEY_PHOTO] ? "den krever nå bilde når du ferdigmelder" : "bilde er ikke lenger påkrevd");
   }
   if (opts.frist !== undefined) {
     const raw = opts.frist.trim().toLowerCase();
@@ -6144,13 +6447,14 @@ const PERM = {
   ATTACH: 1n << 15n,
   HISTORY: 1n << 16n,
   MANAGE_ROLES: 1n << 28n,
+  MANAGE_EVENTS: 1n << 33n, // brukes til å vise admin-kommandoene (se register.mjs)
 };
 const permBits = (...p) => p.reduce((a, b) => a | b, 0n).toString();
 
 // botAssigns: boten gir og fjerner rollen selv, så den må ligge under botens rolle
 const SETUP_ROLES = [
-  { key: "adminRoleId", name: "Frivillig-admin", color: 0xe67e22 },
-  { key: "leaderRoleId", name: "Voksen leder", color: 0x3498db },
+  { key: "adminRoleId", name: "Frivillig-admin", color: 0xe67e22, staff: true },
+  { key: "leaderRoleId", name: "Voksen leder", color: 0x3498db, staff: true },
   { key: "volunteerRoleId", name: "Frivillig", color: 0x57f287, botAssigns: true, mentionable: true },
   { key: "roleRecruitId", name: "Rekrutt", color: 0x95a5a6, botAssigns: true },
   { key: "roleVeteranId", name: "Veteran", color: 0x5865f2, botAssigns: true },
@@ -6257,6 +6561,7 @@ async function claimFirstSetup(guildId, userId) {
         },
       }),
     );
+    resetSettingsCache();
     return true;
   } catch (err) {
     if (err.name === "ConditionalCheckFailedException") return false;
@@ -6381,18 +6686,25 @@ async function runSetup(p) {
           continue;
         }
         try {
-          role = await withRetry(() =>
-            discord(`/guilds/${g}/roles`, {
-              method: "POST",
-              body: {
-                name: spec.name,
-                color: spec.color,
-                permissions: "0",
-                hoist: false,
-                mentionable: spec.mentionable === true, // Frivillig: så møtepåminnelser kan nevne rollen
-              },
-            }),
-          );
+          const create = (permissions) =>
+            withRetry(() =>
+              discord(`/guilds/${g}/roles`, {
+                method: "POST",
+                body: {
+                  name: spec.name,
+                  color: spec.color,
+                  permissions,
+                  hoist: false,
+                  mentionable: spec.mentionable === true, // Frivillig: så møtepåminnelser kan nevne rollen
+                },
+              }),
+            );
+          // Admin/leder får «Administrer arrangementer», så de ser admin-kommandoene i kommandolisten.
+          // Boten kan bare gi tillatelser den har selv. Har den ikke denne, lages rollen uten.
+          role =
+            spec.staff && has(PERM.MANAGE_EVENTS)
+              ? await create(permBits(PERM.MANAGE_EVENTS))
+              : await create("0");
           how = "laget nå";
         } catch (err) {
           roleLines.push(`• ${spec.name}: ❌ ${setupError(err, "Manage Roles")}`);
@@ -6406,6 +6718,11 @@ async function runSetup(p) {
       updates[spec.key] = role.id;
       ids[spec.key] = role.id;
       roleLines.push(`• <@&${role.id}>: ${how}`);
+      const rolePerms = BigInt(role.permissions ?? 0);
+      if (spec.staff && (rolePerms & (PERM.ADMIN | PERM.MANAGE_EVENTS)) === 0n)
+        warnings.push(
+          `<@&${role.id}> ser ikke admin-kommandoene i kommandolisten. Slå på *Administrer arrangementer* (Manage Events) for rollen i Serverinnstillinger → Roller.`,
+        );
     }
 
     // ---- Kategori ----
@@ -6613,10 +6930,374 @@ async function runSetup(p) {
 }
 
 /* ============================================================
+ * Pause ved uteblivelser (av som standard: noShowLimit = 0)
+ * En uteblivelse = påmeldt oppgave der fristen gikk ut uten at den ble ferdigmeldt eller sluppet,
+ * eller påmeldt møte uten innsjekk (og uten «Meld meg av» / forfall).
+ * ============================================================ */
+
+// Har brukeren pause nå? Gir datoen pausen varer til (YYYY-MM-DD, første dag man kan melde seg på igjen).
+async function pauseOf(userId) {
+  const profile = await getItem(userKey(userId)).catch(() => null);
+  const until = profile?.pausedUntil;
+  return until && todayOslo() < until ? until : null;
+}
+
+const pauseText = (until) =>
+  `⏸️ Du har en kort pause fra påmelding, fordi du har meldt deg på uten å møte opp eller si fra noen ganger. ` +
+  `Du kan melde deg på igjen fra **${fmtDate(until)}**. Tror du dette er feil, snakk med en voksen leder 💙`;
+
+// Lagrer én uteblivelse og gir pause hvis grensen er nådd
+async function recordNoShow(userId, ref, what, settings) {
+  const ts = now();
+  await db.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: {
+        PK: `USER#${userId}`,
+        SK: `NOSHOW#${ts}#${ref}`,
+        entity: "NOSHOW",
+        userId,
+        what,
+        createdAt: ts,
+      },
+    }),
+  );
+  const profile = await getItem(userKey(userId));
+  const today = todayOslo();
+  if (profile?.pausedUntil && today < profile.pausedUntil) return { paused: false };
+  const windowStart = new Date(
+    Date.now() - settings.noShowWindowDays * 86400000,
+  ).toISOString();
+  const since =
+    profile?.pauseCountFrom && profile.pauseCountFrom > windowStart
+      ? profile.pauseCountFrom
+      : windowStart;
+  const recent = await queryAll({
+    KeyConditionExpression: "PK = :p AND SK BETWEEN :a AND :b",
+    ExpressionAttributeValues: {
+      ":p": `USER#${userId}`,
+      ":a": `NOSHOW#${since}`,
+      ":b": "NOSHOW#~",
+    },
+  });
+  if (recent.length < settings.noShowLimit) return { paused: false };
+
+  const until = addDays(today, settings.noShowPauseDays);
+  await db.send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: userKey(userId),
+      UpdateExpression:
+        "SET pausedUntil = :u, pauseCountFrom = :ts, createdAt = if_not_exists(createdAt, :ts)",
+      ExpressionAttributeValues: { ":u": until, ":ts": now() },
+    }),
+  );
+  await tryDM(userId, {
+    content:
+      `Hei! Du har meldt deg på ${recent.length} ganger uten å møte opp eller si fra (siste: **${what}**).\n` +
+      `Derfor har du en pause fra påmelding til **${fmtDate(until)}**, så andre også får sjansen. Det er ikke en straff, og poengene dine er de samme.\n` +
+      `Neste gang du ikke kan: trykk «Slipp» i \`/mine-oppgaver\` eller «Meld meg av» på møtet, så teller det ikke 💙`,
+  });
+  if (settings.adminChannelId)
+    await postToChannel(settings.adminChannelId, {
+      content:
+        `⏸️ <@${userId}> har fått pause fra påmelding til ${fmtDate(until)} (${recent.length} uteblivelser, siste: ${what}).\n` +
+        `Opphev med \`/pause bruker:@… dager:0\`.`,
+      allowed_mentions: { parse: [] },
+    }).catch((e) => console.warn("Kunne ikke varsle om pause", e.message));
+  return { paused: true };
+}
+
+// Nattjobben: finn nye uteblivelser. Ser bare litt bakover, og aldri før funksjonen ble slått på,
+// så det ikke kommer en bølge av pauser i det man skrur den på.
+async function processNoShows(settings) {
+  if (!settings.noShowLimit) return { off: true };
+  let enabledAt = settings.noShowEnabledAt;
+  if (!enabledAt) {
+    enabledAt = now();
+    await saveSettings({ noShowEnabledAt: enabledAt });
+    return { enabledNow: true };
+  }
+  const today = todayOslo();
+  const enabledDay = new Date(enabledAt).toLocaleDateString("sv-SE", {
+    timeZone: "Europe/Oslo",
+  });
+  let count = 0;
+
+  // Oppgaver: fristen har gått ut (fristdagen er med), oppgaven er fortsatt åpen, og personen er fortsatt påmeldt
+  const fromDay = [addDays(today, -7), enabledDay].sort().at(-1);
+  const open = await queryAll({
+    IndexName: "GSI1",
+    KeyConditionExpression: "GSI1PK = :p",
+    ExpressionAttributeValues: { ":p": "TASKSTATUS#open" },
+  });
+  for (const t of open) {
+    if (!t.deadline || t.deadline >= today || t.deadline < fromDay || t.claimedBy) continue;
+    const signups = await queryAll({
+      KeyConditionExpression: "PK = :p AND begins_with(SK, :s)",
+      FilterExpression: "#st = :a AND attribute_not_exists(noShowAt)",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: { ":p": `TASK#${t.id}`, ":s": "SIGNUP#", ":a": "active" },
+    });
+    for (const su of signups) {
+      try {
+        await db.send(
+          new UpdateCommand({
+            TableName: TABLE,
+            Key: signupKey(t.id, su.userId),
+            UpdateExpression: "SET noShowAt = :ts",
+            ConditionExpression: "#st = :a AND attribute_not_exists(noShowAt)",
+            ExpressionAttributeNames: { "#st": "status" },
+            ExpressionAttributeValues: { ":ts": now(), ":a": "active" },
+          }),
+        );
+      } catch (err) {
+        if (err.name === "ConditionalCheckFailedException") continue;
+        throw err;
+      }
+      await recordNoShow(su.userId, `TASK${t.id}`, `oppgaven «${t.title}»`, settings);
+      count++;
+    }
+  }
+
+  // Møter: innsjekken er stengt, og påmeldte som ikke sjekket inn
+  const closedBefore = new Date(
+    Date.now() - settings.meetingCheckinAfterMin * 60000,
+  ).toISOString();
+  const lookback = [new Date(Date.now() - 3 * 86400000).toISOString(), enabledAt]
+    .sort()
+    .at(-1);
+  const meetings =
+    lookback < closedBefore
+      ? await queryAll({
+          IndexName: "GSI1",
+          KeyConditionExpression: "GSI1PK = :p AND GSI1SK BETWEEN :a AND :b",
+          FilterExpression: "attribute_not_exists(noShowCheckedAt)",
+          ExpressionAttributeValues: { ":p": "MEETINGS", ":a": lookback, ":b": closedBefore },
+        })
+      : [];
+  for (const m of meetings) {
+    try {
+      await db.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: meetingKey(m.id),
+          UpdateExpression: "SET noShowCheckedAt = :ts",
+          ConditionExpression: "attribute_not_exists(noShowCheckedAt)",
+          ExpressionAttributeValues: { ":ts": now() },
+        }),
+      );
+    } catch (err) {
+      if (err.name === "ConditionalCheckFailedException") continue;
+      throw err;
+    }
+    const { attendees } = await meetingPeople(m.id);
+    for (const a of attendees) {
+      if (a.attended) continue;
+      await recordNoShow(a.userId, `MEETING${m.id}`, `møtet «${m.title}»`, settings);
+      count++;
+    }
+  }
+  return { noShows: count };
+}
+
+// /pause bruker dager: admin setter eller opphever (dager: 0) en pause
+async function cmdPause(i, opts) {
+  if (!isAdmin(i)) return ephemeral(NO_ACCESS);
+  const target = opts.bruker;
+  const days = opts.dager;
+  if (days == null) {
+    const until = await pauseOf(target);
+    return ephemeral(
+      until
+        ? `<@${target}> har pause til ${fmtDate(until)}. Opphev med \`dager:0\`.`
+        : `<@${target}> har ingen pause.`,
+    );
+  }
+  const ts = now();
+  if (days === 0) {
+    await db.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: userKey(target),
+        // Tidligere uteblivelser teller ikke lenger når pausen oppheves
+        UpdateExpression: "SET pauseCountFrom = :ts REMOVE pausedUntil",
+        ExpressionAttributeValues: { ":ts": ts },
+      }),
+    );
+    await tryDM(target, { content: "▶️ Pausen din er opphevet. Velkommen tilbake 💙" });
+    return ephemeral(`✅ Pausen for <@${target}> er opphevet.`);
+  }
+  const until = addDays(todayOslo(), days);
+  await db.send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: userKey(target),
+      UpdateExpression:
+        "SET pausedUntil = :u, pauseCountFrom = :ts, createdAt = if_not_exists(createdAt, :ts)",
+      ExpressionAttributeValues: { ":u": until, ":ts": ts },
+    }),
+  );
+  return ephemeral(`✅ <@${target}> har pause fra påmelding til ${fmtDate(until)}.`);
+}
+
+/* ============================================================
+ * Personvern: /slett-bruker sletter alt boten har lagret om en person
+ * ============================================================ */
+
+const ANON = "slettet";
+
+async function cmdSlettBruker(i, opts) {
+  if (!isAdmin(i)) return ephemeral(NO_ACCESS);
+  const target = opts.bruker ?? String(opts.id ?? "").trim();
+  if (!/^\d{5,25}$/.test(target))
+    return ephemeral("Velg en bruker, eller lim inn Discord-ID-en hvis personen har forlatt serveren.");
+  return ephemeral(
+    `⚠️ Dette sletter **alt** boten har lagret om <@${target}> (\`${target}\`): poeng, poenglogg, påmeldinger, ferdigmeldinger, møteoppmøte, ideer, gjester og forslag. ` +
+      `Der personen er nevnt hos andre (f.eks. «godkjent av»), byttes ID-en ut med «${ANON}». Dette kan ikke angres.\n` +
+      `Meldinger som allerede ligger i Discord-kanaler, slettes ikke av boten.`,
+    {
+      components: [
+        { type: 1, components: [button(4, "Slett alt om denne personen", `deluser:${target}`)] },
+      ],
+    },
+  );
+}
+
+// Bytter ut ID-en i verdier hos andre: «<@id>» i tekst, ID alene, og fjerner den fra lister
+function scrub(value, uid) {
+  if (typeof value === "string") {
+    if (value === uid) return ANON;
+    return value.includes(uid) ? value.split(`<@${uid}>`).join(`(${ANON})`).split(uid).join(ANON) : value;
+  }
+  if (Array.isArray(value)) return value.filter((v) => v !== uid).map((v) => scrub(v, uid));
+  return value;
+}
+
+const KEY_ATTRS = new Set(["PK", "SK", "GSI1PK", "GSI1SK", "GSI2PK", "GSI2SK"]);
+
+async function runDeleteUser(p) {
+  const uid = p.targetId;
+  const edit = (content) =>
+    discord(`/webhooks/${p.appId}/${p.token}/messages/@original`, {
+      method: "PATCH",
+      body: { content, components: [], allowed_mentions: { parse: [] } },
+    }).catch((e) => console.warn("Kunne ikke oppdatere slettesvaret", e.message));
+
+  try {
+    const all = await scanAll({});
+    const owns = (it) =>
+      it.PK === `USER#${uid}` ||
+      it.SK === `USER#${uid}` || // månedsteller
+      String(it.SK ?? "").endsWith(`#${uid}`) || // påmelding, ferdigmelding, utkast, møtedeltaker, forfall, takk
+      it.userId === uid; // ideer, gjester, forslag, utsatte DM-er
+    const mine = all.filter(owns);
+
+    // Ventende ferdigmeldinger henger sammen med andres påmeldinger. Vent til de er behandlet.
+    const pending = mine.filter(
+      (it) => String(it.SK).startsWith("SIGNUP#") && it.status === "submitted",
+    );
+    if (pending.length) {
+      await edit(
+        `⏳ <@${uid}> har ${pending.length} ferdigmelding(er) som venter på godkjenning. Godkjenn eller avslå dem først, og kjør \`/slett-bruker\` på nytt.`,
+      );
+      return { blocked: "pending" };
+    }
+
+    let deleted = 0;
+    let scrubbed = 0;
+    for (const it of mine) {
+      const sk = String(it.SK);
+      // Hold tellerne på oppgaver og møter riktige
+      if (sk.startsWith("SIGNUP#") && it.status === "active")
+        await db
+          .send(new TransactWriteCommand({ TransactItems: [taskSlotUpdate(it.taskId, -1)] }))
+          .catch(() => {});
+      if (sk.startsWith("ATTENDEE#"))
+        await db
+          .send(
+            new UpdateCommand({
+              TableName: TABLE,
+              Key: meetingKey(it.meetingId),
+              UpdateExpression: it.attended ? "ADD filledSlots :m, attendedCount :m" : "ADD filledSlots :m",
+              ConditionExpression: "filledSlots > :z",
+              ExpressionAttributeValues: { ":m": -1, ":z": 0 },
+            }),
+          )
+          .catch(() => {});
+      await db.send(new DeleteCommand({ TableName: TABLE, Key: { PK: it.PK, SK: it.SK } }));
+      deleted++;
+    }
+
+    // Anonymiser der personen er nevnt hos andre (godkjent av, gitt av, fullført av osv.)
+    for (const it of all) {
+      if (owns(it)) continue;
+      const changes = {};
+      for (const [k, v] of Object.entries(it)) {
+        if (KEY_ATTRS.has(k)) continue;
+        const nv = scrub(v, uid);
+        if (JSON.stringify(nv) !== JSON.stringify(v)) changes[k] = nv;
+      }
+      const entries = Object.entries(changes);
+      if (!entries.length) continue;
+      const names = {};
+      const values = {};
+      const sets = entries.map(([k, v], n) => {
+        names[`#a${n}`] = k;
+        values[`:a${n}`] = v;
+        return `#a${n} = :a${n}`;
+      });
+      await db.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: { PK: it.PK, SK: it.SK },
+          UpdateExpression: `SET ${sets.join(", ")}`,
+          ExpressionAttributeNames: names,
+          ExpressionAttributeValues: values,
+        }),
+      );
+      scrubbed++;
+    }
+
+    // Nivårollene speiler poengene, så de fjernes også (Frivillig-rollen får stå)
+    resetSettingsCache(); // CONFIG kan ha blitt anonymisert (setupBy)
+    const settings = await loadSettings();
+    const guild = guildIdOf(settings);
+    if (guild)
+      for (const l of LEVELS) {
+        const role = settings[l.role];
+        if (role)
+          await discord(`/guilds/${guild}/members/${uid}/roles/${role}`, { method: "DELETE" }).catch(
+            () => {},
+          );
+      }
+
+    await edit(
+      `🗑️ Ferdig. Slettet ${deleted} element(er) om \`${uid}\` og anonymiserte ${scrubbed} element(er) der personen var nevnt.\n` +
+        `Meldinger i Discord-kanaler er ikke slettet. Fjern dem for hånd hvis det trengs.`,
+    );
+    if (settings.adminChannelId)
+      await postToChannel(settings.adminChannelId, {
+        content: `🗑️ <@${p.requestedBy}> slettet alle data om en bruker (personvern).`,
+        allowed_mentions: { parse: [] },
+      }).catch(() => {});
+    return { deleted, scrubbed };
+  } catch (err) {
+    console.error("Sletting feilet", err);
+    await edit(
+      "⚠️ Slettingen stoppet underveis. Kjør `/slett-bruker` på nytt for å fullføre (det er trygt å kjøre flere ganger).",
+    );
+    return { error: err.message };
+  }
+}
+
+/* ============================================================
  * Lambda-handler
  * ============================================================ */
 
 export const handler = async (event) => {
+  // Lambda gjenbruker modulen mellom kall: hent innstillingene på nytt for hver forespørsel
+  resetSettingsCache();
   // Planlagt jobb fra EventBridge (Scheduler: input {"job":"checkin"})
   if (event.job || event.source === "aws.events") {
     return runJob(event.job ?? "checkin", event);
@@ -6666,4 +7347,25 @@ export const handler = async (event) => {
     if (interaction.type === 4) return json({ type: 8, data: { choices: [] } });
     return ephemeral("Oi, noe gikk galt. Prøv igjen om litt 🙏");
   }
+};
+
+// Rene hjelpefunksjoner, eksportert bare for testene (test/*.test.mjs). Lambda bruker bare handler.
+export const _test = {
+  addDays,
+  isoWeekday,
+  isoWeekKey,
+  osloLocalToIso,
+  periodFor,
+  mondayOf,
+  quarterOf,
+  sharePoints,
+  skipPoints,
+  isQuiet,
+  multiplierFor,
+  streakState,
+  effectiveStreak,
+  levelFor,
+  csvCell,
+  scrub,
+  DEFAULT_SETTINGS,
 };

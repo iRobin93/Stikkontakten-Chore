@@ -355,7 +355,7 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 ## Fase 13: voksne ledere har full tilgang
 
 - Rollen Voksen leder (`leaderRoleId` / `LEADER_ROLE_ID`) har nå **samme tilgang som admin**: slette oppgaver og maler, `/innstillinger`, `/poeng-juster`, `/poenglogg`, `/eksport`, `/oppsett`, `/frivillig-knapp`, `/frivillig-synk` osv.
-- Som admin kan ledere også godkjenne sin egen ferdigmelding (vanlige frivillige kan ikke).
+- Ingen admin eller leder kan godkjenne eller avslå sin egen ferdigmelding, eller en de var med på (se fase 22).
 
 ## Fase 14: alle kan melde seg på, først til mølla får poengene
 
@@ -412,7 +412,7 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 
 ## Fase 20: stille timer (kl. 21–10)
 
-- **Ingen DM fra boten mellom kl. 21 og 10** (norsk tid, sommer- og vintertid håndteres). DM-er som skulle gått ut da (godkjenninger, avslag, innsjekk osv.), legges i kø og sendes ved første timesjobb etter kl. 10.
+- **Ingen DM fra boten mellom kl. 21 og 10** (norsk tid, sommer- og vintertid håndteres). DM-er som skulle gått ut da (godkjenninger, avslag osv.), legges i kø og sendes ved første timesjobb etter kl. 10. Innsjekkene (etter 2 dager) venter i stedet til første timesjobb etter kl. 10, så de fortsatt kan havne i reservekanalen hvis DM er stengt.
 - **Ingen @Frivillig om natta.** Oppgaver og møter som legges ut i stille timer (f.eks. gjentakende oppgaver fra nattjobben kl. 04), legges ut uten å nevne rollen. Ved første timesjobb etter kl. 10 kommer én samlet melding per kanal: «@Frivillig 🌅 Nytt siden i går kveld: **Ta pant**, **Hente vann**».
 - **Møtepåminnelser hoppes over i stille timer** og sendes ved første timesjobb etterpå hvis møtet ikke har startet. (Et møte kl. 09 får derfor ingen påminnelse.)
 - Meldinger i kanaler uten å nevne noen (ukesoppsummering, ferdigmeldinger til admin osv.) går som før, siden de ikke varsler noen.
@@ -430,3 +430,68 @@ Timesjobben (`frivillig-checkin`) sender nå også påminnelser før møter. Ing
 - Gjentakende oppgaver legges ut på sin dag, så ingen kan melde tirsdagens søppel som unødvendig på mandag.
 - Ukesoppsummeringen skiller mellom oppgaver som ble fullført og oppgaver som ble sjekket uten at det trengtes.
 - Oppgaver uten merket kan ikke meldes som ikke nødvendig.
+
+## Fase 22: forbedringer og personvern
+
+**Må gjøres etter oppdateringen**
+
+1. **Admin-kommandoene er skjult for frivillige.** De vises bare for roller med Discord-tillatelsen *Administrer arrangementer* (Manage Events) eller *Administrator*. Slå på *Administrer arrangementer* for **Frivillig-admin** og **Voksen leder** (Serverinnstillinger → Roller → rollen → Tillatelser). Nye roller fra `/oppsett` får den automatisk hvis boten selv har tillatelsen, og `/oppsett` sier fra hvis en rolle mangler den. Boten sjekker fortsatt rollene selv, så dette handler bare om hva som vises i kommandolisten. Vil du ha det som før: sett GitHub-variabelen `HIDE_ADMIN_COMMANDS` til `0` (Settings → Environments → Dev/Prod → Variables) og kjør «Register Discord commands» på nytt.
+2. Registrer kommandoene på nytt (skjer automatisk ved push av `register.mjs`), siden `/pause` og `/slett-bruker` er nye.
+3. Ingen nye tabeller, indekser eller IAM-rettigheter. `lambda:InvokeFunction` (se IAM over) brukes nå også av Godkjenn-knappen og `/slett-bruker`.
+
+**Endringer**
+
+- **Godkjenn-knappen svarer med en gang.** Godkjenningen kjører i bakgrunnen, og meldingen i admin-kanalen oppdateres når den er ferdig (vanligvis innen et sekund). Før kunne knappen få «Interaksjonen mislyktes» ved kaldstart. Mangler `lambda:InvokeFunction`, gjøres det som før. Dobbeltklikk og nytt forsøk etter en feil gir aldri dobbelt poeng.
+- **Ingen kan vurdere sitt eget arbeid.** Admin og ledere kan ikke godkjenne eller avslå en ferdigmelding de har sendt inn eller var med på, eller bekrefte sin egen gjest. Eneste unntak er de med Discord-tillatelsen *Administrator* (f.eks. servereier), så et oppsett med én voksen ikke låser seg.
+- **Innsjekk i stille timer** venter til morgenen (se fase 20). Før kunne innsjekken gå tapt for frivillige med stengt DM.
+- **Raskere svar:** innstillingene hentes én gang per klikk i stedet for mange.
+
+**Nytt: `/slett-bruker` (admin)** – personvern
+
+- Sletter alt boten har lagret om én person: profil og poeng, poenglogg, påmeldinger, ferdigmeldinger, møteoppmøte og forfall, takk, ideer, gjester, forslag og ventende DM-er. Nivårollene fjernes også.
+- Der personen er nevnt hos andre (godkjent av, gitt av, fullført sammen med osv.), byttes ID-en ut med «slettet». Tellere på oppgaver og møter justeres.
+- Velg `bruker`, eller lim inn Discord-ID i `id` hvis personen har forlatt serveren. Du må bekrefte med en rød knapp. Slettingen kan ikke angres.
+- Har personen ferdigmeldinger som venter på godkjenning, må de behandles først.
+- Meldinger som allerede ligger i Discord-kanaler, slettes ikke. Fjern dem for hånd ved behov.
+- Bruker en Scan av tabellen (rettigheten finnes fra før).
+
+**Nytt: pause ved uteblivelser** (av som standard)
+
+- Slå på med `/innstillinger innstilling:noShowLimit verdi:2`. Da gir 2 uteblivelser innen 90 dager en pause på 14 dager fra påmelding.
+- **Uteblivelse:** man er fortsatt påmeldt en oppgave når fristen har gått ut (bare oppgaver med frist), eller man var påmeldt et møte og sjekket ikke inn. Slipper man oppgaven, melder seg av eller melder forfall, teller det ikke.
+- Nattjobben finner uteblivelsene. Den ser bare noen dager bakover, og aldri før funksjonen ble slått på, så det kommer ingen bølge av pauser i det du skrur den på.
+- Under pausen kan man ikke melde seg på oppgaver eller frivillige møter. Obligatoriske møter er alltid åpne. Poengene røres ikke.
+- Den frivillige får en vennlig DM som forklarer hvorfor og hvordan man unngår det, og admin-kanalen får beskjed. `/poeng` viser pausen og regelen.
+- `/pause bruker:@… dager:0` opphever pausen (og nullstiller tellingen). `dager:N` setter en pause for hånd, og uten `dager` ser du status.
+- Innstillinger: `noShowLimit` (antall, 0 = av), `noShowPauseDays` (14), `noShowWindowDays` (90).
+
+**Nytt: frie hopp i streaken** (av som standard)
+
+- `/innstillinger innstilling:streakFreeSkips verdi:1` gir hver frivillig ett «fritt hopp» per kvartal: én uke uten oppmøte (skole, ferie, sykdom) tar ikke ned streaken.
+- Hoppet brukes automatisk neste gang personen møter opp etter en tapt uke, og tilbakestilles hvert kvartal.
+
+**Utvikling**
+
+- `npm test` kjører testene i `test/` (datoer, sommertid, poengdeling, streak, stille timer, CSV). Deploy-workflowen kjører `npm run check` og `npm test` først og stopper hvis noe feiler.
+- AWS SDK-pakkene ligger som `devDependencies`, bare for testene. De tas ikke med i zip-filen, siden Lambda-runtimen har dem.
+
+## Fase 23: mer i forslag, og «krever bilde» på oppgaver
+
+**`/foreslå`** har nye valgfrie felt. Alle er bare forslag: admin bestemmer til slutt.
+
+- `poeng`: hvor mange poeng den frivillige synes oppgaven bør gi (1–1000)
+- `størrelse`: lite, middels eller stort
+- `bilde_påkrevd`: om man bør legge ved bilde når den er ferdig
+- `kan_være_unødvendig`: om den noen ganger ikke trengs (se fase 21)
+- `frist`: ÅÅÅÅ-MM-DD
+
+Admin ser forslagene i admin-kanalen. Når admin trykker **Godkjenn og publiser**, er skjemaet allerede fylt ut med det som ble foreslått (størrelse, poeng, bilde ja/nei, ikke nødvendig ja/nei, frist), så admin bare justerer det som skal endres. Endrer admin poengene, står det i DM-en til den som foreslo («Du foreslo 40, og en voksen satte den til 30»).
+
+**Krever bilde** (`bilde_påkrevd`) finnes nå på `/oppgave-ny`, `/oppgave-rediger` og `/mal-ny` (oppgaver fra malen arver det).
+
+- Oppgaven viser «📸 krever bilde» i `/oppgaver`, `/mine-oppgaver`, `/mal-liste` og i `#frivillig`.
+- Ferdigmelding uten bilde stoppes med en forklaring. Ferdig-knappen kan ikke legge ved bilde, så den ber personen bruke `/ferdig` med `bilde`. Det samme gjelder «Ikke nødvendig» (bilde av f.eks. en halvtom søppelbøtte).
+- Gjelder også tillitsbasert modus.
+- Slår du det på med `/oppgave-rediger`, får påmeldte beskjed på DM.
+
+Kjør «Register Discord commands» (skjer automatisk ved push av `register.mjs`) så de nye valgene dukker opp.

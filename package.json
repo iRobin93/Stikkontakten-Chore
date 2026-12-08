@@ -1,16 +1,23 @@
 {
-  "name": "my-bot",
+  "name": "stikkontakten-frivillig-bot",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "private": true,
+  "description": "Discord-bot for frivillige på gamingsenter (AWS Lambda)",
   "type": "module",
+  "main": "index.mjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check": "node --check index.mjs && node --check register.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
   "dependencies": {
     "discord-interactions": "^4.4.0"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.0.0",
+    "@aws-sdk/client-lambda": "^3.0.0",
+    "@aws-sdk/lib-dynamodb": "^3.0.0"
   }
 }
