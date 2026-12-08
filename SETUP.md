@@ -648,3 +648,18 @@ Mangler noe, viser siden hvilke variabler som mangler. Ingen nye IAM-rettigheter
 - **Har du allerede en kanal som heter `oppgaver`**, tas den i bruk, men `/oppsett` endrer ikke tillatelsene på kanaler som finnes fra før. Gjør det selv: Rediger kanal → Tillatelser → Frivillig: slå **av** *Send meldinger*, *Opprett offentlige tråder*, *Opprett private tråder* og *Send meldinger i tråder*. Slå **på** *Se kanal* og *Les meldingshistorikk*. Åpne oppgaver flyttes ikke i dette tilfellet.
 - **Velg en annen kanal** med «Oppgavekanal» i innstillingene (nettsiden eller `/innstillinger`). Fjerner du den, legges oppgaver i «Kanal for frivillige» igjen, som før.
 - Slash-kommandoene (`/oppgaver`, `/ferdig` osv.) virker fortsatt overalt. Svarene er private, så de roter ikke til kanalen.
+
+## Fase 31: kommentar på ferdigmeldinger
+
+**Krever kommentar** (`kommentar_påkrevd`) er et nytt valg på oppgaver, akkurat som «krever bilde». Det finnes på nettsiden (ny/rediger oppgave og gjentakende oppgaver), `/oppgave-ny`, `/oppgave-rediger` og `/mal-ny`. Oppgaver fra en mal arver det.
+
+- Oppgaven viser «💬 krever kommentar» i `/oppgaver`, `/mine-oppgaver`, `#oppgaver` og på nettsiden.
+- **Ferdig-knappen** (og «Ikke nødvendig») åpner et lite skjema: «Pant: hva gjorde du?». Kommentaren må være minst 2 tegn (maks 300).
+- **`/ferdig`** har fått feltet `kommentar`. Uten bilde åpnes samme skjema hvis kommentaren mangler.
+- **Krever oppgaven både bilde og kommentar**, må den ferdigmeldes med `/ferdig` med både `bilde` og `kommentar` (Discord-skjemaer kan ikke ta imot bilder). Boten sier fra om dette.
+- **Kommentar er alltid mulig:** alle kan legge til `kommentar` i `/ferdig`, også når den ikke er påkrevd.
+- **Lederne ser kommentaren** i ferdigmeldingen i admin-kanalen («💬 Kommentar»), på nettsiden under Godkjenninger, og i logglinjen i tillitsbasert modus.
+- Kommentaren følger med når andre var med (listen «hvem var med»), og slettes med `/slett-bruker`.
+- `/foreslå` har ikke fått dette valget (godkjenningsskjemaet i Discord er fullt). Rediger oppgaven etter godkjenning hvis den skal kreve kommentar.
+
+Kjør «Register Discord commands» (skjer automatisk ved push av `register.mjs`) så de nye valgene dukker opp.

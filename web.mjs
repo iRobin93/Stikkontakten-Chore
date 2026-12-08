@@ -715,6 +715,7 @@ const intOrNull = (v) => (v != null && /^-?\d+$/.test(v.trim()) ? Number(v.trim(
 function taskFlags(t) {
   return [
     t.photoRequired && '<span class="tag">📸 krever bilde</span>',
+    t.noteRequired && '<span class="tag">💬 krever kommentar</span>',
     t.canSkip && '<span class="tag">kan være unødvendig</span>',
     t.claimedBy && '<span class="tag warn">venter på godkjenning</span>',
   ]
@@ -732,6 +733,7 @@ function taskFormFields(api, t = {}) {
   <label>Beskrivelse<textarea name="beskrivelse" maxlength="300">${esc(t.description ?? "")}</textarea></label>
   <div class="row">
     <label class="check"><input type="checkbox" name="bilde_påkrevd" value="1"${t.photoRequired ? " checked" : ""}> Krever bilde</label>
+    <label class="check"><input type="checkbox" name="kommentar_påkrevd" value="1"${t.noteRequired ? " checked" : ""}> Krever kommentar</label>
     <label class="check"><input type="checkbox" name="kan_være_unødvendig" value="1"${t.canSkip ? " checked" : ""}> Kan være unødvendig</label>
   </div>`;
 }
@@ -874,6 +876,7 @@ function taskOptions(form, { forEdit = false } = {}) {
   else if (forEdit) add("frist", "ingen");
   add("kan_være_unødvendig", yes(form, "kan_være_unødvendig"));
   add("bilde_påkrevd", yes(form, "bilde_påkrevd"));
+  add("kommentar_påkrevd", yes(form, "kommentar_påkrevd"));
   return { opts };
 }
 
@@ -905,6 +908,7 @@ async function actTaskEdit(ctx, form) {
         : o.value !== (task.deadlineTime ? `${task.deadline} ${task.deadlineTime}` : task.deadline);
     if (o.name === "kan_være_unødvendig") return o.value !== (task.canSkip === true);
     if (o.name === "bilde_påkrevd") return o.value !== (task.photoRequired === true);
+    if (o.name === "kommentar_påkrevd") return o.value !== (task.noteRequired === true);
     return true;
   });
   return fromResult(await cmd(ctx, "oppgave-rediger", [{ name: "oppgave", value: id }, ...opts]));
@@ -927,6 +931,7 @@ const templateForm = (form) => ({
   dueTime: (form.get("fristkl") ?? "").trim(),
   canSkip: yes(form, "kan_være_unødvendig"),
   photoRequired: yes(form, "bilde_påkrevd"),
+  noteRequired: yes(form, "kommentar_påkrevd"),
 });
 
 async function actTplNew(ctx, form) {
@@ -1223,6 +1228,7 @@ async function pageApprovals(ctx) {
       return `<div class="card"><h2>${c.kind === "skip" ? "✔️ Ikke nødvendig: " : ""}${esc(task.title)}</h2>
       <p class="small">Ferdigmeldt av <b>${nameOf(names, c.userId)}</b>${c.helpers?.length ? ` sammen med ${c.helpers.map((h) => nameOf(names, h)).join(", ")}` : ""} · ${esc(fmtDateTime(c.submittedAt))}<br>
       ${esc(task.points)} poeng${people.length > 1 && c.kind !== "skip" ? ` delt på ${people.length}` : ""}${c.kind === "skip" ? ` · ${esc(settings.skipPointsPct)} % til hver` : ""}${task.photoRequired ? ' · <span class="tag">📸 krever bilde</span>' : ""}</p>
+      ${c.note ? `<p style="background:#f6f7f9;border-left:3px solid #c9ced6;padding:8px 12px;margin:8px 0">💬 ${esc(c.note)}</p>` : task.noteRequired ? '<p class="small muted">Ingen kommentar.</p>' : ""}
       ${photo ? `<a href="${esc(photo)}" rel="noreferrer" target="_blank"><img class="photo" src="${esc(photo)}" alt="Bilde av oppgaven" referrerpolicy="no-referrer"></a>` : c.photoUrl ? '<p class="small muted">Bildet er ikke tilgjengelig lenger.</p>' : ""}
       <div class="actions">
         <form class="inline" method="post" action="/admin/do/completion-approve">${hidden(ctx, back)}<input type="hidden" name="task" value="${esc(task.id)}"><input type="hidden" name="uid" value="${esc(c.userId)}"><button>✅ Godkjenn</button></form>

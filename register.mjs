@@ -30,6 +30,12 @@ const commands = [
         description: "Bilde av oppgaven (ikke av personer)",
       },
       {
+        type: STRING,
+        name: "kommentar",
+        description: "Kort kommentar til lederne (f.eks. hva du gjorde)",
+        max_length: 300,
+      },
+      {
         type: BOOLEAN,
         name: "ikke_nødvendig",
         description: "Oppgaven trengtes ikke denne gangen (gir litt poeng for å sjekke)",
@@ -198,6 +204,11 @@ const commands = [
         name: "bilde_påkrevd",
         description: "Må ferdigmeldingen ha bilde?",
       },
+      {
+        type: BOOLEAN,
+        name: "kommentar_påkrevd",
+        description: "Må ferdigmeldingen ha en kort kommentar?",
+      },
     ],
   },
   {
@@ -254,6 +265,11 @@ const commands = [
         type: BOOLEAN,
         name: "bilde_påkrevd",
         description: "Må ferdigmeldingen ha bilde?",
+      },
+      {
+        type: BOOLEAN,
+        name: "kommentar_påkrevd",
+        description: "Må ferdigmeldingen ha en kort kommentar?",
       },
     ],
   },
@@ -370,6 +386,11 @@ const commands = [
         type: BOOLEAN,
         name: "bilde_påkrevd",
         description: "Må ferdigmeldingen ha bilde?",
+      },
+      {
+        type: BOOLEAN,
+        name: "kommentar_påkrevd",
+        description: "Må ferdigmeldingen ha en kort kommentar?",
       },
     ],
   },

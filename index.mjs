@@ -886,6 +886,7 @@ function taskLine(t, myStatus) {
   ];
   if (t.deadline) parts.push(`frist ${fmtDeadline(t)}`);
   if (t.photoRequired) parts.push("📸 krever bilde");
+  if (t.noteRequired) parts.push("💬 krever kommentar");
   let line = parts.join(" · ");
   if (t.description) line += `\n> ${t.description.slice(0, 80)}`;
   if (myStatus && MY_STATUS_TEXT[myStatus])
@@ -980,7 +981,8 @@ async function renderMine(userId, notice = "") {
     const t = byId.get(s.taskId);
     const when =
       (t.deadline ? ` · frist ${fmtDeadline(t)}` : "") +
-      (t.photoRequired ? " · 📸 krever bilde" : "");
+      (t.photoRequired ? " · 📸 krever bilde" : "") +
+      (t.noteRequired ? " · 💬 krever kommentar" : "");
     const taken =
       s.status === "active" && t.claimedBy && t.claimedBy !== userId
         ? "\n⏳ Noen andre har ferdigmeldt denne. Blir den ikke godkjent, kan du fortsatt ta den."
@@ -1208,7 +1210,8 @@ function taskAnnouncement(task, state = "open", by = null, signed = []) {
   lines.push(
     `${SIZES[task.size] ?? task.size} · ${task.points} poeng` +
       (task.deadline ? ` · frist ${fmtDeadline(task)}` : "") +
-      (task.photoRequired ? " · 📸 krever bilde (bruk `/ferdig` med bilde)" : ""),
+      (task.photoRequired ? " · 📸 krever bilde (bruk `/ferdig` med bilde)" : "") +
+      (task.noteRequired ? " · 💬 krever kommentar" : ""),
   );
   if (state === "open") {
     const shown = signed.slice(0, 40).map((u) => `<@${u}>`).join(", ");
@@ -1383,6 +1386,38 @@ function mentionList(ids) {
 
 const KEY_SKIP = "kan_være_unødvendig";
 const KEY_PHOTO = "bilde_påkrevd";
+const KEY_NOTE = "kommentar_påkrevd";
+const NOTE_MAX = 300;
+const NOTE_REQUIRED_TEXT = (title) =>
+  `💬 **${title}** krever en kort kommentar. Skriv \`/ferdig\`, velg oppgaven og fyll inn \`kommentar\` (f.eks. hva du gjorde eller hvor mye det var).`;
+
+// Skjema for kommentar (fra Ferdig-knappen, eller /ferdig uten bilde)
+function noteModal(task, mode) {
+  return json({
+    type: 9,
+    data: {
+      custom_id: `fin_note:${task.id}:${mode}`,
+      title: "Kommentar".slice(0, 45),
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "note",
+              label: `${task.title}: hva gjorde du?`.slice(0, 45),
+              style: 2,
+              required: true,
+              min_length: 2,
+              max_length: NOTE_MAX,
+              placeholder: "F.eks. hva du gjorde, hvor mye det var, eller noe lederne bør vite",
+            },
+          ],
+        },
+      ],
+    },
+  });
+}
 const PHOTO_REQUIRED_TEXT = (title, skip) =>
   `📸 **${title}** krever bilde. Skriv \`/ferdig\`, velg oppgaven${skip ? ", sett `ikke_nødvendig` til True" : ""} og legg ved et bilde i \`bilde\`. Bildet skal vise oppgaven, ikke personer.`;
 
@@ -1417,7 +1452,14 @@ async function cmdFerdig(i, opts, userId) {
   const attachment = opts.bilde
     ? i.data.resolved?.attachments?.[opts.bilde]
     : null;
-  return startFinish(i, opts.oppgave, userId, attachment, opts["ikke_nødvendig"] === true ? "skip" : "done");
+  return startFinish(
+    i,
+    opts.oppgave,
+    userId,
+    attachment,
+    opts["ikke_nødvendig"] === true ? "skip" : "done",
+    opts.kommentar,
+  );
 }
 
 // Felles sjekk før ferdigmelding (/ferdig, Ferdig-knappen og listen over hvem som var med)
@@ -1468,7 +1510,7 @@ async function memberNames(guildId, ids) {
 const draftKey = (taskId, userId) => ({ PK: `TASK#${taskId}`, SK: `DRAFT#${userId}` });
 
 // Steg 1: er andre påmeldt, spør hvem som var med (nedtrekksliste med bare de påmeldte). Ellers send inn.
-async function startFinish(i, taskId, userId, attachment, mode = "done") {
+async function startFinish(i, taskId, userId, attachment, mode = "done", note) {
   const gate = await loadSettings();
   if (!isVolunteer(i, gate)) return notVolunteerReply(gate);
   const c = await finishCheck(taskId, userId);
@@ -1478,7 +1520,16 @@ async function startFinish(i, taskId, userId, attachment, mode = "done") {
   if (attachment?.content_type && !attachment.content_type.startsWith("image/"))
     return ephemeral("Vedlegget må være et bilde.");
   if (c.task.photoRequired && !attachment?.url)
-    return ephemeral(PHOTO_REQUIRED_TEXT(c.task.title, mode === "skip"));
+    return ephemeral(
+      PHOTO_REQUIRED_TEXT(c.task.title, mode === "skip") +
+        (c.task.noteRequired ? "\nDen krever også en kommentar: fyll inn `kommentar` samtidig." : ""),
+    );
+  note = String(note ?? "").trim().slice(0, NOTE_MAX) || undefined;
+  if (c.task.noteRequired && !note) {
+    // Uten bilde kan kommentaren spørres om i et skjema. Med bilde (fra /ferdig) må den skrives i kommandoen.
+    if (!attachment?.url) return noteModal(c.task, mode);
+    return ephemeral(NOTE_REQUIRED_TEXT(c.task.title));
+  }
 
   const others = (
     await queryAll({
@@ -1490,7 +1541,7 @@ async function startFinish(i, taskId, userId, attachment, mode = "done") {
     .sort((a, b) => (a.signedUpAt ?? "").localeCompare(b.signedUpAt ?? ""))
     .slice(0, 25)
     .map((x) => x.userId);
-  if (!others.length) return submitFinish(taskId, userId, [], attachment, mode);
+  if (!others.length) return submitFinish(taskId, userId, [], attachment, mode, note);
 
   // Husk bildet til personen har valgt hvem som var med
   await db.send(
@@ -1504,6 +1555,7 @@ async function startFinish(i, taskId, userId, attachment, mode = "done") {
         photoHeight: attachment?.height,
         photoSize: attachment?.size,
         contentType: attachment?.content_type,
+        note,
         createdAt: now(),
       },
     }),
@@ -1551,7 +1603,7 @@ async function finishFromPicker(i, taskId, userId, helpers, mode = "done") {
         content_type: draft.contentType,
       }
     : null;
-  const resp = await submitFinish(taskId, userId, helpers, attachment, mode);
+  const resp = await submitFinish(taskId, userId, helpers, attachment, mode, draft?.note);
   await db
     .send(new DeleteCommand({ TableName: TABLE, Key: draftKey(taskId, userId) }))
     .catch(() => {});
@@ -1560,7 +1612,7 @@ async function finishFromPicker(i, taskId, userId, helpers, mode = "done") {
 }
 
 // Selve ferdigmeldingen (med eventuelle medhjelpere som deler poengene)
-async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
+async function submitFinish(taskId, userId, chosen, attachment, mode = "done", note) {
   const c = await finishCheck(taskId, userId);
   if (c.error) return ephemeral(c.error);
   const { task, settings, trust } = c;
@@ -1569,6 +1621,8 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
     return ephemeral("Denne oppgaven kan ikke meldes som «Ikke nødvendig».");
   if (task.photoRequired && !attachment?.url)
     return ephemeral(PHOTO_REQUIRED_TEXT(task.title, skip));
+  note = String(note ?? "").trim().slice(0, NOTE_MAX) || undefined;
+  if (task.noteRequired && !note) return ephemeral(NOTE_REQUIRED_TEXT(task.title));
 
   const helpers = [...new Set(chosen)].filter((h) => h && h !== userId);
   if (helpers.length) {
@@ -1598,6 +1652,7 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
           photoHeight: attachment?.height,
           photoSize: attachment?.size,
           ...(helpers.length ? { helpers } : {}),
+          ...(note ? { note } : {}), // kommentar fra den frivillige
           ...(skip ? { kind: "skip" } : {}), // sjekket, men ikke nødvendig
           status: "pending",
           submittedAt: ts,
@@ -1636,7 +1691,7 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
           : "Noe skjedde samtidig. Prøv igjen om litt 🙂",
     );
 
-  if (trust) return finishTrusted(task, userId, settings, photoUrl, attachment);
+  if (trust) return finishTrusted(task, userId, settings, photoUrl, attachment, note);
   await withTimeout(refreshTaskAnnouncement(taskId), 1000);
 
   try {
@@ -1669,6 +1724,7 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
             ...(helpers.length
               ? [{ name: "Sammen med", value: mentionList(helpers), inline: false }]
               : []),
+            ...(note ? [{ name: "💬 Kommentar", value: note, inline: false }] : []),
           ],
           image: photoUrl ? { url: photoUrl } : undefined,
         },
@@ -1730,7 +1786,7 @@ async function submitFinish(taskId, userId, chosen, attachment, mode = "done") {
 
 // Tillitsbasert modus: ferdigmeldingen godkjennes med en gang, og admin-kanalen får bare en logglinje.
 // Bildet publiseres ikke automatisk i bildekanalen, siden ingen voksen har sett det (personvern).
-async function finishTrusted(task, userId, settings, photoUrl, attachment) {
+async function finishTrusted(task, userId, settings, photoUrl, attachment, note) {
   const r = await approveCompletion(task.id, userId, "tillit");
   if (!r.ok) return ephemeral("Noe skjedde samtidig. Prøv igjen om litt 🙂");
 
@@ -1746,9 +1802,17 @@ async function finishTrusted(task, userId, settings, photoUrl, attachment) {
             : `🤝 <@${userId}> fullførte **${task.title}** og fikk ${r.award.delta} poeng${awardNote(r.award)}${helperText(r)} (tillitsbasert, ingen godkjenning).\n`) +
           `_Noe som ikke stemmer? Rett det med \`/poeng-juster\`._`,
         allowed_mentions: { parse: [] },
-        embeds: photoUrl
-          ? [{ title: task.title, color: 0x57f287, image: { url: photoUrl } }]
-          : [],
+        embeds:
+          photoUrl || note
+            ? [
+                {
+                  title: task.title,
+                  color: 0x57f287,
+                  ...(note ? { description: `💬 ${note}` } : {}),
+                  ...(photoUrl ? { image: { url: photoUrl } } : {}),
+                },
+              ]
+            : [],
         });
         await db
           .send(
@@ -2360,6 +2424,7 @@ async function cmdOppgaveNy(i, opts, userId) {
     createdBy: userId,
     canSkip: opts[KEY_SKIP] === true,
     photoRequired: opts[KEY_PHOTO] === true,
+    noteRequired: opts[KEY_NOTE] === true,
   });
   await db.send(
     new PutCommand({
@@ -2381,6 +2446,7 @@ async function cmdOppgaveNy(i, opts, userId) {
       `${SIZES[size]} · ${points} poeng` +
       (task.deadline ? ` · frist ${fmtDeadline(task)}` : "") +
       (task.photoRequired ? " · 📸 krever bilde" : "") +
+      (task.noteRequired ? " · 💬 krever kommentar" : "") +
       `\nMeld deg på med \`/oppgaver\`! Den som først ferdigmelder, får poengene.`,
   });
 }
@@ -2933,6 +2999,11 @@ async function handleModal(i) {
   if (action === "idea_use_modal") return ideaUse(i, taskId);
   if (action === "sg_ok_modal") return suggestionApprove(i, taskId);
   if (action === "sg_no_modal") return suggestionReject(i, taskId);
+  if (action === "fin_note") {
+    // Kommentar fra Ferdig-knappen (targetId = "skip" for «Ikke nødvendig»)
+    const note = i.data.components?.[0]?.components?.[0]?.value ?? "";
+    return startFinish(i, taskId, userOf(i).id, null, targetId === "skip" ? "skip" : "done", note);
+  }
   if (action === "mt_absent_modal") {
     const meetingId = taskId;
     const reason = i.data.components?.[0]?.components?.[0]?.value?.trim() ?? "";
@@ -3093,6 +3164,7 @@ function buildTaskItem({
   templateId,
   canSkip,
   photoRequired,
+  noteRequired,
 }) {
   const id = randomBytes(4).toString("hex");
   const createdAt = now();
@@ -3111,6 +3183,7 @@ function buildTaskItem({
     templateId,
     ...(canSkip ? { canSkip: true } : {}), // kan meldes «Ikke nødvendig»
     ...(photoRequired ? { photoRequired: true } : {}), // ferdigmelding må ha bilde
+    ...(noteRequired ? { noteRequired: true } : {}), // ferdigmelding må ha kommentar
     status: "open",
     createdBy,
     createdAt,
@@ -3167,6 +3240,7 @@ async function spawnFromTemplate(tpl, today) {
     templateId: tpl.id,
     canSkip: tpl.canSkip === true,
     photoRequired: tpl.photoRequired === true,
+    noteRequired: tpl.noteRequired === true,
   });
   const r = await transact([
     {
@@ -3407,6 +3481,7 @@ async function cmdMalNy(i, opts, userId) {
     dueDays: opts.fristdager,
     ...(opts[KEY_SKIP] === true ? { canSkip: true } : {}),
     ...(opts[KEY_PHOTO] === true ? { photoRequired: true } : {}),
+    ...(opts[KEY_NOTE] === true ? { noteRequired: true } : {}),
     rotation: "none", // rotasjon er ikke innført ennå
     createdBy: userId,
     createdAt: now(),
@@ -3436,7 +3511,7 @@ async function cmdMalListe(i) {
     return ephemeral("Ingen maler ennå. Lag en med `/mal-ny`.");
   const lines = templates.map(
     (t) =>
-      `• **${t.title}** · ${INTERVALS[t.interval]}, ${describeSchedule(t)} · ${SIZES[t.size]} · ${t.points} poeng${t.photoRequired ? " · 📸 krever bilde" : ""}`,
+      `• **${t.title}** · ${INTERVALS[t.interval]}, ${describeSchedule(t)} · ${SIZES[t.size]} · ${t.points} poeng${t.photoRequired ? " · 📸 krever bilde" : ""}${t.noteRequired ? " · 💬 krever kommentar" : ""}`,
   );
   return ephemeral(`**Maler**\n${lines.join("\n")}`.slice(0, 1990));
 }
@@ -5335,6 +5410,11 @@ async function cmdOppgaveRediger(i, opts, userId) {
   if (opts[KEY_SKIP] !== undefined && opts[KEY_SKIP] !== (task.canSkip === true)) {
     setField("canSkip", opts[KEY_SKIP]);
     labels.push(opts[KEY_SKIP] ? "kan meldes «Ikke nødvendig»" : "«Ikke nødvendig» slått av");
+  }
+  if (opts[KEY_NOTE] !== undefined && opts[KEY_NOTE] !== (task.noteRequired === true)) {
+    setField("noteRequired", opts[KEY_NOTE]);
+    labels.push(opts[KEY_NOTE] ? "krever kommentar" : "kommentar ikke påkrevd");
+    notifyParts.push(opts[KEY_NOTE] ? "den krever nå en kort kommentar når du ferdigmelder" : "kommentar er ikke lenger påkrevd");
   }
   if (opts[KEY_PHOTO] !== undefined && opts[KEY_PHOTO] !== (task.photoRequired === true)) {
     setField("photoRequired", opts[KEY_PHOTO]);
@@ -7512,6 +7592,7 @@ function helpPayload(i, settings) {
     "• Ferdig? Trykk «✅ Ferdig» eller bruk `/ferdig`",
     "• Den som ferdigmelder først, får poengene. Gjorde dere den sammen? Velg hvem som var med, så deles poengene",
     "• 📸 Står det «krever bilde»? Bruk `/ferdig` og legg ved et bilde av oppgaven (aldri av personer)",
+    "• 💬 Står det «krever kommentar»? Skriv kort hva du gjorde når du trykker Ferdig. Du kan alltid legge til en kommentar med `/ferdig kommentar:`",
     "• ✔️ Noen oppgaver har «Ikke nødvendig». Trengtes den ikke (f.eks. søpla var nesten tom)? Trykk den, så får du litt poeng for å sjekke",
     `• Etter ${s.checkinDays} dager spør jeg hvordan det går. Kan du ikke likevel? Slipp den i \`/mine-oppgaver\`. Helt greit, ingen straff!`,
     "",
@@ -8262,6 +8343,7 @@ async function templateValues(f) {
       dueTime,
       canSkip: f.canSkip === true,
       photoRequired: f.photoRequired === true,
+      noteRequired: f.noteRequired === true,
     },
   };
 }
@@ -8291,6 +8373,7 @@ async function webCreateTemplate(user, f) {
     ...(v.dueTime ? { dueTime: v.dueTime } : {}),
     ...(v.canSkip ? { canSkip: true } : {}),
     ...(v.photoRequired ? { photoRequired: true } : {}),
+    ...(v.noteRequired ? { noteRequired: true } : {}),
     rotation: "none",
     createdBy: user.id,
     createdAt: now(),
